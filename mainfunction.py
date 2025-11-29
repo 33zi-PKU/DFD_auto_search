@@ -64,8 +64,25 @@ def compute_post_shock_gas_state(model, rho1, p1, u1, T1=None, Y1_dict=None,
     if not use_iteration:
         return rho2, p2, u2
 
+    # 温度范围限制
+    T_min = 100.0  # 最小温度 [K]
+    T_max = 5000.0  # 最大温度 [K]
+    
     for iter_count in range(max_iter):
         T2 = p2 / (rho2 * R_g)
+        
+        # 确保温度在合理范围内
+        if T2 < T_min or T2 > T_max:
+            import warnings
+            warnings.warn(
+                f"compute_post_shock_gas_state: 计算得到的温度 T2={T2:.1f}K 超出合理范围 "
+                f"[{T_min:.1f}, {T_max:.1f}]K，已限制到范围内"
+            )
+            T2 = max(T_min, min(T2, T_max))
+            # 根据限制后的温度重新计算密度（保持压强不变）
+            rho2 = p2 / (R_g * T2)
+            u2 = (rho1 * u1) / rho2
+        
         gamma_new = gamma  # 固定
 
         gamma_rel_change = 0.0
@@ -80,6 +97,10 @@ def compute_post_shock_gas_state(model, rho1, p1, u1, T1=None, Y1_dict=None,
         p2_rel_change = abs(p2_new - p2) / (p2 + 1e-30)
         rho2_rel_change = abs(rho2_new - rho2) / (rho2 + 1e-30)
         T2_new = p2_new / (rho2_new * R_g)
+        
+        # 确保新温度在合理范围内
+        T2_new = max(T_min, min(T2_new, T_max))
+        
         T2_rel_change = abs(T2_new - T2) / (T2 + 1e-30)
 
         p2 = p2_new
@@ -201,6 +222,10 @@ def make_post_shock_initial_state(
         R_univ = ct.gas_constant
         R_g = R_univ / MW_mix
         T2 = p2 / (rho2 * R_g)
+        
+        # 确保温度在合理范围内
+        T2 = max(100.0, min(T2, 5000.0))
+        
         a1 = np.sqrt(model.gamma if hasattr(model, 'gamma') and model.gamma else 1.4 * R_g * T1)
         M1 = u1 / a1
         print(f"  激波诊断: M1={M1:.3f}, T1={T1:.1f}K -> T2={T2:.1f}K, "
@@ -910,15 +935,31 @@ def diagnose_shock_calculation(model, rho1, p1, u1, T1, Y1_dict):
     rho2, p2, u2 = compute_post_shock_gas_state(model, rho1, p1, u1,
                                                 T1=T1, Y1_dict=Y1_dict)
     T2 = p2 / (rho2 * R_g)
+    
+    # 确保温度在合理范围内，避免 Cantera 报错
+    T2 = max(100.0, min(T2, 5000.0))
 
-    gas.TPY = T2, p2, Y1
-    gamma2 = gas.cp_mass / (gas.cv_mass + 1e-30)
-    a2 = np.sqrt(gamma2 * R_g * T2)
-    M2 = u2 / a2
+    try:
+        gas.TPY = T2, p2, Y1
+        gamma2 = gas.cp_mass / (gas.cv_mass + 1e-30)
+        a2 = np.sqrt(gamma2 * R_g * T2)
+        M2 = u2 / a2
 
-    h1 = gas.enthalpy_mass
-    gas.TPY = T2, p2, Y1
-    h2 = gas.enthalpy_mass
+        h1 = gas.enthalpy_mass
+        gas.TPY = T2, p2, Y1
+        h2 = gas.enthalpy_mass
+    except Exception as e:
+        import warnings
+        warnings.warn(
+            f"diagnose_shock_calculation: 在 T2={T2:.1f}K, p2={p2:.2e}Pa 时设置 Cantera 状态失败: {e}。"
+            f"使用固定 gamma 估算。"
+        )
+        # 使用固定 gamma 作为后备
+        gamma2 = gamma1
+        a2 = np.sqrt(gamma2 * R_g * T2)
+        M2 = u2 / a2
+        h1 = 0.0  # 无法计算，设为0
+        h2 = 0.0
     energy_lhs = h2 - h1
     energy_rhs = 0.5 * (u1**2 - u2**2)
     energy_error = abs(energy_lhs - energy_rhs) / (abs(energy_rhs) + 1e-30)
@@ -1364,7 +1405,7 @@ def scan_for_CJ_solutions(model,
 if __name__ == "__main__":
 
     d_p0_input = 2e-6
-    phi_Al_input = 0.4
+    phi_Al_input = 1e-10
     phi_H2_input = 0.6
     X_O2_ox_input = 0.21
 
@@ -1419,8 +1460,8 @@ if __name__ == "__main__":
     print(f"m_p1  = {m_p1:.3e} kg, N_p1 = {N_p1:.3e} 1/m^3, d_p0 = {d_p0_input:.3e} m")
     print("==========================================\n")
 
-    u1_min = 1670
-    u1_max = 1720
+    u1_min = 1780.0370625
+    u1_max = 1780.037125
     x_end = 2.0
 
     print("开始扫描寻找所有可能的第一前沿 CJ 解...")
@@ -1430,7 +1471,7 @@ if __name__ == "__main__":
         N_p1, m_p1, u_p1, T_p1,
         Y1_dict,
         u1_min, u1_max,
-        n_scan=101,
+        n_scan=21,
         x_end=x_end,
         atol=1e-9, rtol=1e-7, max_step=1e-4,
         verbose=True,

@@ -478,7 +478,7 @@ if __name__ == "__main__":
     # 假设你已经从 shooting 方法得到了一个波速（这里用示例值）
     # 实际使用时，应该从 mainfunction.py 或 solution_auto_search.py 获得
     print("\n注意：这里使用示例波速，实际使用时请从 shooting 方法获得")
-    u1_CJ_example = 1748.52  # 示例值，请替换为实际值
+    u1_CJ_example = 1780.037  # 示例值，请替换为实际值
     
     # 执行跳跃计算
     try:
