@@ -223,12 +223,38 @@ class DFDModel:
         self,
         mech="h2o2.yaml",
         gamma=1.3,  # 固定比热比
-        # ====== 气相 H2/air 两步反应进度模型参数 ======
-        Q_gas=2.1e6,      # [J/kg_gas] 气相总放热（占位，需你后续根据文献标定）
-        tau_i0=1.0e-6,    # [s] 诱导期参考时间尺度
-        Ea_i=50e3,       # [J/mol] 诱导期有效活化能
-        tau_r0=1e-6,    # [s] 放热期参考时间尺度
-        Ea_r=80e3,        # [J/mol] 放热期有效活化能
+        # ====== 气相 H2/air 两步反应进度模型参数（基准） ======
+        Q_gas=2.1e6,      # [J/kg_gas] 气相总放热（占位，可按文献重标定）
+        tau_i0=1.0e-6,    # [s] 诱导期参考时间尺度（Arrhenius 后备）
+        Ea_i=50e3,        # [J/mol] 诱导期有效活化能（Arrhenius 后备）
+        tau_r0=1e-6,      # [s] 放热期参考时间尺度（Arrhenius 后备）
+        Ea_r=80e3,        # [J/mol] 放热期有效活化能（Arrhenius 后备）
+        # ====== NEW: Zaev & Kirillov IPM 选项 / 参数 ======
+        use_zaev_induction=False,    # 是否启用 Zaev 型 t_ind 查表模型
+        use_zaev_heat_release=True,  # 是否启用 H2/air Zaev t_hr 经验式
+        # 诱导时间表格 (t_ind) 相关参数（表本身需你用详细机理离线生成）
+        T_ind_min=900.0,    # Zaev 建议：T < 900K 视为无诱导进展
+        T_ind_max=2500.0,   # T > 2500K 用高温近似 t_ind = A_ind / (α P)
+        A_ind=1.1085e10,    # [Pa·s] 或相应单位常数（需要和 P 单位自洽）
+        alpha_ind=1.0,      # 无量纲比例系数
+        T_ind_grid=None,    # 1D 数组 [K]，升序
+        P_ind_grid=None,    # 1D 数组 [Pa]，升序
+        t_ind_table=None,   # 2D 数组 [s]，shape=(len(T_grid), len(P_grid))
+        # 诱导 Arrhenius 后备时的压力指数 τ_i ∝ (p_ref/p)^n_i
+        n_i_pressure=0.0,
+        p_ref_gas=ct.one_atm,
+        # 放热期特征时间 Zaev H2/air 经验式参数
+        hr_model="zaev_h2_air",
+        hr_prefactor=1.0e-5,          # 公式前面的 10^-5 [s]
+        hr_T_ref=1100.0,              # [K]
+        hr_T_exponent_const=0.64,     # T 指数中的常数 0.64
+        hr_T_exponent_P_coeff=0.055,  # T 指数中的 P 系数 0.055
+        hr_P_exponent=1.5,            # P^-1.5
+        hr_ER_exponent=0.6,           # ER^-0.6
+        T_hr_valid_min=1100.0,
+        T_hr_valid_max=2100.0,
+        P_hr_valid_min_atm=1.0,
+        P_hr_valid_max_atm=50.0,
         # ====== 颗粒 / 表面反应参数 ======
         rho_p=2700.0,     # [kg/m^3]
         MW_p=27.0,        # [kg/kmol]
@@ -259,13 +285,39 @@ class DFDModel:
             gamma = 1.3
         self.gamma = gamma
 
-        # 两步进度模型参数
+        # 两步进度模型参数（基准）
         self.Q_gas = Q_gas
         self.tau_i0 = tau_i0
         self.Ea_i = Ea_i
         self.tau_r0 = tau_r0
         self.Ea_r = Ea_r
         self.T_ref_gas = 300.0  # 参考温度
+
+        # ==== NEW: Zaev & Kirillov IPM 相关开关与参数 ====
+        self.use_zaev_induction = use_zaev_induction
+        self.use_zaev_heat_release = use_zaev_heat_release
+
+        self.T_ind_min = T_ind_min
+        self.T_ind_max = T_ind_max
+        self.A_ind = A_ind
+        self.alpha_ind = alpha_ind
+        self.T_ind_grid = T_ind_grid
+        self.P_ind_grid = P_ind_grid
+        self.t_ind_table = t_ind_table
+        self.n_i_pressure = n_i_pressure
+        self.p_ref_gas = p_ref_gas
+
+        self.hr_model = hr_model
+        self.hr_prefactor = hr_prefactor
+        self.hr_T_ref = hr_T_ref
+        self.hr_T_exponent_const = hr_T_exponent_const
+        self.hr_T_exponent_P_coeff = hr_T_exponent_P_coeff
+        self.hr_P_exponent = hr_P_exponent
+        self.hr_ER_exponent = hr_ER_exponent
+        self.T_hr_valid_min = T_hr_valid_min
+        self.T_hr_valid_max = T_hr_valid_max
+        self.P_hr_valid_min_atm = P_hr_valid_min_atm
+        self.P_hr_valid_max_atm = P_hr_valid_max_atm
 
         # 颗粒 / 表面反应参数
         self.rho_p = rho_p
@@ -311,6 +363,9 @@ class DFDModel:
         self.Y_H2O_0 = 0.0
         self.Y_N2_0 = None
 
+        # 上游等效比（由 compute_upstream_from_user_params 设置）
+        self.phi_H2 = None
+
         # 冻结生成焓（这里保留，但不再用来驱动反应放热）
         T_ref = 298.15
         p_ref = ct.one_atm
@@ -318,6 +373,138 @@ class DFDModel:
         h0_molar = self.gas.standard_enthalpies_RT * ct.gas_constant * T_ref
         W = self.gas.molecular_weights
         self.h0_mass = h0_molar / W  # 目前未直接使用
+
+    # ------------------------------------------------------------------
+    # Zaev & Kirillov: 诱导期特征时间 t_ind(T,p)
+    # ------------------------------------------------------------------
+    def t_ind(self, T, p):
+        """
+        返回给定局部温度 T [K]、压力 p [Pa] 下的诱导时间 t_ind [s]。
+
+        优先：
+        1) 若 use_zaev_induction=True 且提供了 t_ind_table，则用 Zaev 的查表+Arrhenius 插值；
+        2) 否则退回原来的 Arrhenius τ_i0/Ea_i（可选简单压力指数）。
+        """
+        R_univ = ct.gas_constant
+
+        # Zaev 查表模型
+        if (self.use_zaev_induction and
+                (self.T_ind_grid is not None) and
+                (self.P_ind_grid is not None) and
+                (self.t_ind_table is not None)):
+            # T < T_ind_min: 视作 t_ind^{-1}=0
+            if T < self.T_ind_min:
+                return 1e9  # 数值上给一个极大时间，dλ_i/dt≈0
+
+            # T > T_ind_max: 用高温近似 t_ind = A_ind / (α·P)
+            if T > self.T_ind_max:
+                return self.A_ind / (self.alpha_ind * (p + 1e-30))
+
+            T_grid = np.asarray(self.T_ind_grid)
+            P_grid = np.asarray(self.P_ind_grid)
+            table = np.asarray(self.t_ind_table)
+
+            # clip 到表格范围内
+            T_star = float(np.clip(T, T_grid[0], T_grid[-1]))
+            P_star = float(np.clip(p, P_grid[0], P_grid[-1]))
+
+            # 找到 T1 < T* < T2
+            i_T_hi = int(np.searchsorted(T_grid, T_star))
+            if i_T_hi == 0:
+                i_T_lo, i_T_hi = 0, 1
+            elif i_T_hi >= len(T_grid):
+                i_T_hi = len(T_grid) - 1
+                i_T_lo = i_T_hi - 1
+            else:
+                i_T_lo = i_T_hi - 1
+            T1 = float(T_grid[i_T_lo])
+            T2 = float(T_grid[i_T_hi])
+
+            # 找到 P1 < P* < P2
+            i_P_hi = int(np.searchsorted(P_grid, P_star))
+            if i_P_hi == 0:
+                i_P_lo, i_P_hi = 0, 1
+            elif i_P_hi >= len(P_grid):
+                i_P_hi = len(P_grid) - 1
+                i_P_lo = i_P_hi - 1
+            else:
+                i_P_lo = i_P_hi - 1
+            P1 = float(P_grid[i_P_lo])
+            P2 = float(P_grid[i_P_hi])
+
+            t11 = float(table[i_T_lo, i_P_lo])
+            t12 = float(table[i_T_lo, i_P_hi])
+            t21 = float(table[i_T_hi, i_P_lo])
+            t22 = float(table[i_T_hi, i_P_hi])
+
+            # Zaev 文中的 Arrhenius-like 双线性插值
+            tau = (1.0 / T_star - 1.0 / T1) / ((1.0 / T2 - 1.0 / T1) + 1e-30)
+            pi = (np.log(P_star) - np.log(P1)) / ((np.log(P2) - np.log(P1)) + 1e-30)
+
+            ln_t = (
+                np.log(t11) * (1.0 - tau) * (1.0 - pi) +
+                np.log(t21) * tau * (1.0 - pi) +
+                np.log(t12) * (1.0 - tau) * pi +
+                np.log(t22) * tau * pi
+            )
+            return max(float(np.exp(ln_t)), 1e-20)
+
+        # Arrhenius 后备：τ_i(T, p) = τ_i0 exp(Ea_i/R (1/T - 1/T_ref)) (p_ref/p)^n_i
+        T_ref = self.T_ref_gas
+        arg = self.Ea_i / (R_univ + 1e-30) * (1.0 / (T + 1e-30) - 1.0 / T_ref)
+        arg = float(np.clip(arg, -100.0, 100.0))
+        tau = self.tau_i0 * np.exp(arg)
+
+        if self.n_i_pressure != 0.0:
+            tau *= (self.p_ref_gas / (p + 1e-30)) ** self.n_i_pressure
+
+        return max(float(tau), 1e-20)
+
+    # ------------------------------------------------------------------
+    # Zaev & Kirillov: 放热期特征时间 t_hr(T,p,phi)
+    # ------------------------------------------------------------------
+    def t_hr(self, T, p):
+        """
+        返回给定局部温度 T [K]、压力 p [Pa] 下的放热特征时间 t_hr [s]。
+
+        默认使用 Zaev & Kirillov 给出的 H2/air 经验式：
+          t_hr = 1e-5 * (T/1100)^{0.64 - 0.055 P_atm} * P_atm^{-1.5} * ER^{-0.6}
+
+        若 use_zaev_heat_release=False 或 hr_model != 'zaev_h2_air'，
+        则退回 Arrhenius τ_r0/Ea_r。
+        """
+        R_univ = ct.gas_constant
+
+        if self.use_zaev_heat_release and self.hr_model == "zaev_h2_air":
+            # p -> atm
+            P_atm = float(p / (ct.one_atm + 1e-30))
+            # 限制在经验式有效区间
+            P_atm_clamped = float(np.clip(P_atm,
+                                          self.P_hr_valid_min_atm,
+                                          self.P_hr_valid_max_atm))
+            T_clamped = float(np.clip(T,
+                                      self.T_hr_valid_min,
+                                      self.T_hr_valid_max))
+
+            ER = self.phi_H2 if (self.phi_H2 is not None) else 1.0
+            ER = max(float(ER), 1e-6)
+
+            exp_T = self.hr_T_exponent_const - self.hr_T_exponent_P_coeff * P_atm_clamped
+
+            t_hr_val = (
+                self.hr_prefactor *
+                (T_clamped / self.hr_T_ref) ** exp_T *
+                (P_atm_clamped ** (-self.hr_P_exponent)) *
+                (ER ** (-self.hr_ER_exponent))
+            )
+            return max(float(t_hr_val), 1e-20)
+
+        # Arrhenius 后备
+        T_ref = self.T_ref_gas
+        arg = self.Ea_r / (R_univ + 1e-30) * (1.0 / (T + 1e-30) - 1.0 / T_ref)
+        arg = float(np.clip(arg, -100.0, 100.0))
+        tau = self.tau_r0 * np.exp(arg)
+        return max(float(tau), 1e-20)
 
     # ------------------------------------------------------------------
     # 从状态 y 计算所有中间量
@@ -423,15 +610,9 @@ class DFDModel:
         H = N_p * np.pi * d_p * Nu_p * lambda_c * (T_c - T_p)
 
         # ========== 气相两步反应进度模型（H2/air，全局） ==========
-        # τ_i(T), τ_r(T) 采用简单 Arrhenius 形式（你后续可按文献改）
-        T_ref = self.T_ref_gas
-        # 避免 exp 溢出
-        def _safe_exp(arg):
-            arg = np.clip(arg, -100.0, 100.0)
-            return np.exp(arg)
-
-        tau_i = self.tau_i0 * _safe_exp(self.Ea_i / (R_univ + 1e-30) * (1.0 / (T_c + 1e-30) - 1.0 / T_ref))
-        tau_r = self.tau_r0 * _safe_exp(self.Ea_r / (R_univ + 1e-30) * (1.0 / (T_c + 1e-30) - 1.0 / T_ref))
+        # 使用 Zaev/Sichel-IPM 风格的温度、压力依赖特征时间
+        tau_i = self.t_ind(T_c, p)
+        tau_r = self.t_hr(T_c, p)
 
         tau_i = max(tau_i, 1e-20)
         tau_r = max(tau_r, 1e-20)
@@ -446,7 +627,7 @@ class DFDModel:
         # ========== 气相物种源项：仅通过进度模型 & 铝反应 ==========
         Fdot_species = np.zeros_like(Y)  # [kg/(m^3·s)]
 
-        # 1) 纯气相 H2/O2 -> H2O，要求 Σω_mass = 0
+        # 1) 纯气相 H2/O2 -> H2O，全局只通过 λ_r 控制
         if (self.Y_H2_0 is not None and
                 self.i_H2 is not None and
                 self.i_H2O is not None):
@@ -473,7 +654,6 @@ class DFDModel:
         Fdot_species += surf_mass
 
         # ---------- 反应焓源项：只用全局 q_gas ----------
-        # 这里不再使用详细物种生成焓；直接用全局放热
         h_term = -q_gas  # 注意 rhs 里有 "- h_term"，因此这里取负号
 
         # 声速 / Ma
@@ -875,6 +1055,9 @@ def compute_upstream_from_user_params(
     model.Y_H2O_0 = 0.0
     model.Y_N2_0 = Y_N2
 
+    # NEW: 把等效比存入 model，用于 Zaev t_hr 相关式中的 ER
+    model.phi_H2 = phi_H2
+
     return rho1, T_p1, m_p1, N_p1, Y1_dict
 
 
@@ -1195,6 +1378,9 @@ if __name__ == "__main__":
     model = DFDModel(
         mech="h2o2.yaml",
         gamma=1.3,
+        # 默认已经 use_zaev_heat_release=True;
+        # 如果以后做了 t_ind 表，可以把 use_zaev_induction 也改成 True，
+        # 并传入 T_ind_grid / P_ind_grid / t_ind_table。
         rho_p=rho_Al,
         MW_p=27.0,
         nu_O2=3,
