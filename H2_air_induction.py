@@ -322,7 +322,7 @@ if __name__ == "__main__":
 
     phi = 0.6
     O2_fraction = 0.21
-    T0 = 1000.4       # K
+    T0 = 1560.4       # K
     P0 = 2516.32e3    # Pa (~ 24.9 atm)
 
     calc = InductionTimeCalculator(
@@ -339,7 +339,7 @@ if __name__ == "__main__":
         T0=T0,
         P0=P0,
         dT=50.0,
-        t_end=5e-1,        # 例如最多算 5 ms
+        t_end=5e-3,        # 例如最多算 5 ms
         return_history=True,
     )
 

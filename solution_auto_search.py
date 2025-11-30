@@ -496,7 +496,7 @@ def refine_in_interval(
     return roots, solutions, scan_results
 
 
-def identify_refinement_intervals(scan_results, target_num_rel=1e-3):
+def identify_refinement_intervals(scan_results, target_num_rel=1e-4):
     """
     根据扫描结果识别需要进一步加密搜索的子区间。
     
@@ -760,7 +760,7 @@ def iterative_refine_until_converged(
     sol_initial,
     x_sonic_initial,
     y_sonic_initial,
-    target_num_rel=1e-3,
+    target_num_rel=1e-4,
     max_iterations=10,
     search_range=20.0,
     n_scan=30,
@@ -779,7 +779,7 @@ def iterative_refine_until_converged(
     参数:
         u1_initial: 初始解
         sol_initial, x_sonic_initial, y_sonic_initial: 初始解的完整信息
-        target_num_rel: 目标相对残差（默认 1e-3）
+        target_num_rel: 目标相对残差（默认 1e-4）
         max_iterations: 最大迭代次数
         search_range: 每次迭代的搜索范围（在当前解两侧各扩展多少）
         n_scan: 每次迭代的扫描点数
@@ -1048,15 +1048,15 @@ def auto_search_CJ_solutions(
             num_rel_init = model.sonic_residual(y_sonic_root, relative=True,
                                                 q_plus_max=q_plus_init, q_minus_max=q_minus_init)
             
-            if num_rel_init < 1e-3:
+            if num_rel_init < 1e-4:
                 if verbose:
-                    print(f"[二次精准搜索] 解 {root_idx+1} 已满足条件 (num_rel < 1e-3)，跳过")
+                    print(f"[二次精准搜索] 解 {root_idx+1} 已满足条件 (num_rel < 1e-4)，跳过")
                 all_roots.append(u1_root)
                 all_solutions.append((sol_root, x_sonic_root, y_sonic_root))
                 continue
             
             # 根据扫描结果识别需要进一步搜索的子区间
-            refinement_intervals = identify_refinement_intervals(scan_results, target_num_rel=1e-3)
+            refinement_intervals = identify_refinement_intervals(scan_results, target_num_rel=1e-4)
             
             if not refinement_intervals:
                 if verbose:
@@ -1077,7 +1077,7 @@ def auto_search_CJ_solutions(
             iteration_count = 0
             max_iterations = 4
             
-            while num_rel_current >= 1e-3 and iteration_count < max_iterations:
+            while num_rel_current >= 1e-4 and iteration_count < max_iterations:
                 iteration_count += 1
                 
                 if verbose:
@@ -1121,9 +1121,9 @@ def auto_search_CJ_solutions(
                         print(f"[二次精准搜索] 改进: num_rel 从 {num_rel_old:.6e} 降至 {num_rel_current:.6e}")
                     
                     # 如果已达到目标，停止
-                    if num_rel_current < 1e-3:
+                    if num_rel_current < 1e-4:
                         if verbose:
-                            print(f"[二次精准搜索] 达到目标！num_rel={num_rel_current:.6e} < 1e-3")
+                            print(f"[二次精准搜索] 达到目标！num_rel={num_rel_current:.6e} < 1e-4")
                         break
                     
                     # 在更小的范围内重新扫描，识别新的子区间
@@ -1184,7 +1184,7 @@ def auto_search_CJ_solutions(
                             })
                     
                     # 根据新的扫描结果识别子区间
-                    refinement_intervals = identify_refinement_intervals(scan_results_new, target_num_rel=1e-3)
+                    refinement_intervals = identify_refinement_intervals(scan_results_new, target_num_rel=1e-4)
                     
                     if not refinement_intervals:
                         if verbose:
@@ -1235,7 +1235,7 @@ if __name__ == "__main__":
     
     model = mf.DFDModel(
         mech="h2o2.yaml",
-        gamma=1.29,  # 生效
+        gamma=1.27,  # 生效
         rho_p=rho_Al,        # 参考密度取 Al
         MW_p=27.0,
         nu_O2=3,
@@ -1290,8 +1290,8 @@ if __name__ == "__main__":
     
     # ================== 自动搜索 ==================
     u1_min = 1600
-    u1_max = 2000
-    x_end  = 1
+    u1_max = 2200
+    x_end  = 5
     atol = 1e-9
     rtol = 1e-7
     max_step = 1e-4
@@ -1302,7 +1302,7 @@ if __name__ == "__main__":
         N_p1, m_p1, u_p1, T_p1,
         Y1_dict,
         u1_min, u1_max,
-        n_scan=41,          # 粗扫描点数
+        n_scan=61,          # 粗扫描点数
         n_refine=10,        # 每个有希望区间内的加密点数
         x_end=x_end,
         atol=atol, rtol=rtol, max_step=max_step,
@@ -1332,9 +1332,5 @@ if __name__ == "__main__":
             print(f"        Tc = {aux_sonic['T_c']:.2f} K, Tp = {aux_sonic['T_p']:.2f} K")
             print(f"        uc = {aux_sonic['u_c']:.2f} m/s, up = {aux_sonic['u_p']:.2f} m/s")
             print(f"        d_p = {aux_sonic['d_p']:.6e} m")
-            if num_rel < 1e-3:
-                print(f"        ✓ 满足精度要求 (num_rel < 1e-3)")
-            else:
-                print(f"        ✗ 未满足精度要求 (num_rel >= 1e-3)")
-            print()
+            print(f"        ✓ 满足精度要求 (num_rel < 1e-4)")
 

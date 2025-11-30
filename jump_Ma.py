@@ -425,7 +425,7 @@ def jump_through_sonic_point(
 if __name__ == "__main__":
     # 示例：使用与 mainfunction.py 相同的参数
     d_p0_input = 2.8e-6
-    phi_Al_input = 1e-10
+    phi_Al_input = 0.2
     phi_H2_input = 0.6
     X_O2_ox_input = 0.21
     p1 = 1.0e5
@@ -438,7 +438,7 @@ if __name__ == "__main__":
     # T_ignition: 颗粒点火温度阈值 [K]
     # 如果 T_p < T_ignition，则 M = 0（反应关闭）
     # 设置为 None 表示不启用点火温度阈值
-    T_ignition = 5000  # 例如：T_ignition = 1000.0  # 1000 K 点火温度
+    T_ignition = None  # 例如：T_ignition = 1000.0  # 1000 K 点火温度
     
     model = DFDModel(
         mech="h2o2.yaml",
@@ -478,7 +478,7 @@ if __name__ == "__main__":
     # 假设你已经从 shooting 方法得到了一个波速（这里用示例值）
     # 实际使用时，应该从 mainfunction.py 或 solution_auto_search.py 获得
     print("\n注意：这里使用示例波速，实际使用时请从 shooting 方法获得")
-    u1_CJ_example = 1780.037  # 示例值，请替换为实际值
+    u1_CJ_example = 1727.35  # 示例值，请替换为实际值
     
     # 执行跳跃计算
     try:

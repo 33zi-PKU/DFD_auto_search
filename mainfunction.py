@@ -249,7 +249,8 @@ class DFDModel:
         mech="h2o2.yaml",
         gamma=1.3,  # 固定比热比
         # ====== 气相 H2/air 两步反应进度模型参数（基准） ======
-        Q_gas=2.1e6,      # [J/kg_gas] 气相总放热（占位，可按文献重标定）
+        Q_gas=None,       # [J/kg_gas] 若为 None，则由氢气热值和当量比自动计算
+        q_H2_LHV=1.2e8,   # [J/kg_H2] 氢气低热值，用来生成 Q_gas(φ)
         tau_i0=1.0e-6,    # [s] 诱导期参考时间尺度（Arrhenius 后备）
         Ea_i=50e3,        # [J/mol] 诱导期有效活化能（Arrhenius 后备）
         tau_r0=1e-6,      # [s] 放热期参考时间尺度（Arrhenius 后备）
@@ -311,7 +312,12 @@ class DFDModel:
         self.gamma = gamma
 
         # 两步进度模型参数（基准）
-        self.Q_gas = Q_gas
+        # 气相总放热 Q_gas：若用户未显式给出，则在
+        # compute_upstream_from_user_params() 中根据氢气热值和当量比自动计算
+        self.q_H2_LHV = q_H2_LHV
+        self._Q_gas_user_fixed = (Q_gas is not None)
+        self.Q_gas = Q_gas if Q_gas is not None else 0.0
+
         self.tau_i0 = tau_i0
         self.Ea_i = Ea_i
         self.tau_r0 = tau_r0
@@ -1099,6 +1105,11 @@ def compute_upstream_from_user_params(
     # NEW: 把等效比存入 model，用于 Zaev t_hr 相关式中的 ER
     model.phi_H2 = phi_H2
 
+    # NEW: 若 Q_gas 未被用户手动锁定，则用氢气热值 + 上游 H2 质量分数生成
+    if not getattr(model, "_Q_gas_user_fixed", False):
+        if getattr(model, "q_H2_LHV", None) is not None:
+            model.Q_gas = model.q_H2_LHV * Y_H2
+
     return rho1, T_p1, m_p1, N_p1, Y1_dict
 
 
@@ -1418,7 +1429,7 @@ if __name__ == "__main__":
 
     model = DFDModel(
         mech="h2o2.yaml",
-        gamma=1.3,
+        gamma=1.29,
         # 默认已经 use_zaev_heat_release=True;
         # 如果以后做了 t_ind 表，可以把 use_zaev_induction 也改成 True，
         # 并传入 T_ind_grid / P_ind_grid / t_ind_table。
@@ -1439,6 +1450,7 @@ if __name__ == "__main__":
         Y_Al2O30=0.0,
         rho_Al=rho_Al,
         rho_Al2O3=rho_Al2O3,
+        # Q_gas 不指定 -> 使用 q_H2_LHV * Y_H2(phi_H2) 自动生成
     )
 
     rho1, T_p1, m_p1, N_p1, Y1_dict = compute_upstream_from_user_params(
@@ -1458,10 +1470,11 @@ if __name__ == "__main__":
     print(f"T1   = {T1:.1f} K")
     print(f"Y1(H2) = {Y1_dict['H2']:.5f}, Y1(O2) = {Y1_dict['O2']:.5f}, Y1(N2) = {Y1_dict['N2']:.5f}")
     print(f"m_p1  = {m_p1:.3e} kg, N_p1 = {N_p1:.3e} 1/m^3, d_p0 = {d_p0_input:.3e} m")
+    print(f"Q_gas (from phi_H2) = {model.Q_gas:.3e} J/kg_gas")
     print("==========================================\n")
 
-    u1_min = 1780.0370625
-    u1_max = 1780.037125
+    u1_min = 1760
+    u1_max = 1780
     x_end = 2.0
 
     print("开始扫描寻找所有可能的第一前沿 CJ 解...")
