@@ -13,9 +13,11 @@
 import numpy as np
 from scipy.integrate import solve_ivp
 import cantera as ct
+import matplotlib.pyplot as plt
 from mainfunction import (
     DFDModel, make_post_shock_initial_state, integrate_to_sonic,
-    TARGET_MA2, compute_upstream_from_user_params
+    TARGET_MA2, compute_upstream_from_user_params,
+    compute_post_shock_gas_state, make_initial_state
 )
 
 
@@ -284,7 +286,7 @@ def integrate_after_jump(model, y0_after, x_start, x_end,
         aux = model._aux_from_state(y)
         Ma = aux["Ma"]
         return Ma - Ma_threshold
-    ma_below_threshold.terminal = False  # 不终止积分
+    ma_below_threshold.terminal = True  # 检测到事件后终止积分
     ma_below_threshold.direction = -1.0  # 只检测从大到小的穿越
     
     sol = solve_ivp(
@@ -316,6 +318,794 @@ def integrate_after_jump(model, y0_after, x_start, x_end,
     return sol
 
 
+def jump_shock_in_supersonic(model, y_before, verbose=True):
+    """
+    在超声速区执行激波跳跃，使用 Rankine-Hugoniot 关系。
+    
+    参数:
+        model: DFDModel 实例
+        y_before: 跳跃前的状态向量（在超声速区，Ma > 1）
+        verbose: 是否打印诊断信息
+    
+    返回:
+        y_after: 跳跃后的状态向量
+        shock_info: 包含跳跃前后状态的字典
+    """
+    # 提取跳跃前状态
+    rho_c_before = y_before[0]
+    p_before = y_before[1]
+    u_c_before = y_before[2]
+    N_p_before = y_before[3]
+    m_p_before = y_before[4]
+    u_p_before = y_before[5]
+    T_p_before = y_before[6]
+    ns = model.ns
+    F_before = y_before[7:7 + ns]
+    Y_Al = y_before[7 + ns]
+    Y_Al2O3 = y_before[7 + ns + 1]
+    lam_i = y_before[7 + ns + 2]
+    lam_r = y_before[7 + ns + 3]
+    
+    # 计算跳跃前的辅助量
+    aux_before = model._aux_from_state(y_before)
+    Ma_before = aux_before["Ma"]
+    R_g = aux_before["R_g"]
+    T_c_before = aux_before["T_c"]
+    Y_before = aux_before["Y"]
+    
+    if Ma_before <= 1.0:
+        raise ValueError(
+            f"预激波马赫数 Ma={Ma_before:.6f} <= 1，不能形成正常激波"
+        )
+    
+    if verbose:
+        print(f"\n===== 超声速区激波跳跃 =====")
+        print(f"跳跃前: Ma = {Ma_before:.6f}, rho = {rho_c_before:.4f}, "
+              f"p = {p_before:.4e}, u = {u_c_before:.4f}, T = {T_c_before:.2f}")
+    
+    # 构建 Y1_dict（从当前组分质量分数）
+    Y1_dict = {}
+    for i, name in enumerate(model.species_names):
+        Y1_dict[name] = Y_before[i]
+    
+    # 使用 Rankine-Hugoniot 关系计算激波后的气相状态
+    rho_c_after, p_after, u_c_after = compute_post_shock_gas_state(
+        model, rho_c_before, p_before, u_c_before,
+        T1=T_c_before, Y1_dict=Y1_dict,
+        use_iteration=True, tol=1e-7, max_iter=30
+    )
+    
+    # 计算激波后的温度
+    T_c_after = p_after / (rho_c_after * R_g)
+    
+    # 颗粒状态：在激波中假设冻结（颗粒不通过激波）
+    N_p_after = N_p_before
+    m_p_after = m_p_before
+    u_p_after = u_p_before
+    T_p_after = T_p_before
+    
+    # 组分质量通量：F = rho_c * u_c * Y，激波后需要重新计算
+    # 由于组分在激波中冻结，Y 不变，所以 F_after = rho_c_after * u_c_after * Y
+    F_after = rho_c_after * u_c_after * Y_before
+    
+    # 固相内部组分不变
+    Y_Al_after = Y_Al
+    Y_Al2O3_after = Y_Al2O3
+    
+    # 反应进度变量：在激波中冻结
+    lam_i_after = lam_i
+    lam_r_after = lam_r
+    
+    # 验证激波后的 Ma
+    a_c_after = np.sqrt(model.gamma * R_g * T_c_after)
+    Ma_after = u_c_after / a_c_after
+    
+    if verbose:
+        print(f"跳跃后: Ma = {Ma_after:.6f}, rho = {rho_c_after:.4f}, "
+              f"p = {p_after:.4e}, u = {u_c_after:.4f}, T = {T_c_after:.2f}")
+        print(f"激波强度: p2/p1 = {p_after/p_before:.4f}, "
+              f"rho2/rho1 = {rho_c_after/rho_c_before:.4f}")
+    
+    # 构建跳跃后的状态向量
+    y_after = np.empty_like(y_before)
+    y_after[0] = rho_c_after
+    y_after[1] = p_after
+    y_after[2] = u_c_after
+    y_after[3] = N_p_after
+    y_after[4] = m_p_after
+    y_after[5] = u_p_after
+    y_after[6] = T_p_after
+    y_after[7:7 + ns] = F_after
+    y_after[7 + ns] = Y_Al_after
+    y_after[7 + ns + 1] = Y_Al2O3_after
+    y_after[7 + ns + 2] = lam_i_after
+    y_after[7 + ns + 3] = lam_r_after
+    
+    shock_info = {
+        'Ma_before': Ma_before,
+        'Ma_after': Ma_after,
+        'rho_before': rho_c_before,
+        'rho_after': rho_c_after,
+        'p_before': p_before,
+        'p_after': p_after,
+        'u_before': u_c_before,
+        'u_after': u_c_after,
+        'T_before': T_c_before,
+        'T_after': T_c_after,
+        'p_ratio': p_after / p_before,
+        'rho_ratio': rho_c_after / rho_c_before,
+    }
+    
+    return y_after, shock_info
+
+
+def integrate_with_shock_jump_to_sonic(
+    model, y0_supersonic, x_shock, x_end,
+    target_Ma2=0.9999,
+    shock_insert_x=None,
+    atol=1e-8, rtol=1e-6, max_step=1e-4,
+    verbose=True
+):
+    """
+    在超声速区插入激波跳跃，然后继续积分到 Ma^2 = target_Ma2。
+    
+    参数:
+        model: DFDModel 实例
+        y0_supersonic: 超声速区的初始状态（Ma > 1）
+        x_shock: 激波插入位置
+        x_end: 积分终点
+        target_Ma2: 目标 Ma^2（默认 0.9999）
+        shock_insert_x: 如果为 None，则在 x_shock 处立即插入激波；
+                        否则先积分到 shock_insert_x，再插入激波
+        atol, rtol, max_step: 积分器参数
+        verbose: 是否打印信息
+    
+    返回:
+        sol_before_shock: 激波前的积分解（如果 shock_insert_x 不为 None）
+        x_shock_actual: 实际激波位置
+        y_shock_before: 激波前状态
+        y_shock_after: 激波后状态
+        shock_info: 激波信息字典
+        sol_after_shock: 激波后的积分解
+        x_final: 最终到达 target_Ma2 的位置
+        y_final: 最终状态
+        num_residual: 最终状态的相对残差
+    """
+    if verbose:
+        print("\n" + "=" * 60)
+        print("超声速区激波跳跃并积分到声点")
+        print("=" * 60)
+    
+    # 步骤1：如果需要，先积分到激波插入位置
+    if shock_insert_x is not None and shock_insert_x > x_shock:
+        if verbose:
+            print(f"\n步骤1: 积分到激波插入位置 x = {shock_insert_x:.6e} m...")
+        
+        sol_before_shock = solve_ivp(
+            fun=model.rhs,
+            t_span=(x_shock, shock_insert_x),
+            y0=y0_supersonic,
+            method="BDF",
+            atol=atol,
+            rtol=rtol,
+            max_step=max_step,
+        )
+        
+        if not sol_before_shock.success:
+            raise RuntimeError(f"积分到激波位置失败: {sol_before_shock.message}")
+        
+        y_shock_before = sol_before_shock.y[:, -1]
+        x_shock_actual = shock_insert_x
+    else:
+        sol_before_shock = None
+        y_shock_before = y0_supersonic
+        x_shock_actual = x_shock
+    
+    # 验证激波前状态是超声速的
+    aux_before = model._aux_from_state(y_shock_before)
+    Ma_before_shock = aux_before["Ma"]
+    if Ma_before_shock <= 1.0:
+        raise ValueError(
+            f"激波前马赫数 Ma={Ma_before_shock:.6f} <= 1，不能形成正常激波"
+        )
+    
+    if verbose:
+        print(f"\n步骤2: 在 x = {x_shock_actual:.6e} m 处执行激波跳跃...")
+        print(f"激波前: Ma = {Ma_before_shock:.6f}")
+    
+    # 步骤2：执行激波跳跃
+    y_shock_after, shock_info = jump_shock_in_supersonic(
+        model, y_shock_before, verbose=verbose
+    )
+    
+    # 步骤3：从激波后状态继续积分到 target_Ma2
+    if verbose:
+        print(f"\n步骤3: 从激波后状态积分到 Ma^2 = {target_Ma2:.6f}...")
+    
+    # 定义事件：Ma^2 达到 target_Ma2
+    def ma2_reaches_target(x, y):
+        return model.mach2_minus_target(y, target_Ma2=target_Ma2)
+    ma2_reaches_target.terminal = True
+    ma2_reaches_target.direction = 0.0
+    
+    sol_after_shock = solve_ivp(
+        fun=model.rhs,
+        t_span=(x_shock_actual, x_end),
+        y0=y_shock_after,
+        method="BDF",
+        atol=atol,
+        rtol=rtol,
+        max_step=max_step,
+        events=ma2_reaches_target,
+    )
+    
+    if not sol_after_shock.success:
+        raise RuntimeError(f"激波后积分失败: {sol_after_shock.message}")
+    
+    # 检查是否到达 target_Ma2
+    if len(sol_after_shock.t_events[0]) > 0:
+        x_final = sol_after_shock.t_events[0][-1]
+        y_final = sol_after_shock.y_events[0][-1]
+        reached = True
+    else:
+        x_final = sol_after_shock.t[-1]
+        y_final = sol_after_shock.y[:, -1]
+        reached = False
+        aux_final = model._aux_from_state(y_final)
+        Ma_final = aux_final["Ma"]
+        if verbose:
+            print(f"警告: 未能到达 Ma^2 = {target_Ma2:.6f}，"
+                  f"积分到 x = {x_final:.6e} m, Ma = {Ma_final:.6f}")
+    
+    # 计算从声点跳跃后到最终状态的整个积分过程中的 q_plus_max 和 q_minus_max（用于相对残差）
+    # 这包括：1) 从声点跳跃后到激波前的积分（如果有） 2) 激波后的积分
+    q_plus_max = 0.0
+    q_minus_max = 0.0
+    
+    # 如果有激波前的积分，也要包含这部分
+    if sol_before_shock is not None:
+        for i in range(sol_before_shock.y.shape[1]):
+            q_plus, q_minus = model.compute_q_plus_minus(sol_before_shock.y[:, i])
+            q_plus_max = max(q_plus_max, q_plus)
+            q_minus_max = max(q_minus_max, q_minus)
+    
+    # 激波后的积分
+    for i in range(sol_after_shock.y.shape[1]):
+        q_plus, q_minus = model.compute_q_plus_minus(sol_after_shock.y[:, i])
+        q_plus_max = max(q_plus_max, q_plus)
+        q_minus_max = max(q_minus_max, q_minus)
+    
+    # 计算最终状态的相对残差
+    num_residual = model.sonic_residual(y_final, relative=True,
+                                       q_plus_max=q_plus_max, q_minus_max=q_minus_max)
+    
+    aux_final = model._aux_from_state(y_final)
+    Ma_final = aux_final["Ma"]
+    
+    if verbose:
+        print(f"\n最终状态:")
+        print(f"  x = {x_final:.6e} m")
+        print(f"  Ma = {Ma_final:.6f} (Ma^2 = {Ma_final**2:.6f})")
+        print(f"  相对残差 num_rel = {num_residual:.6e}")
+        print("=" * 60)
+    
+    return (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
+            shock_info, sol_after_shock, x_final, y_final, num_residual)
+
+
+def scan_shock_insertion_positions(
+    model, y0_supersonic, x_start, x_end,
+    x_shock_min, x_shock_max, n_scan=20,
+    target_Ma2=0.9999,
+    atol=1e-8, rtol=1e-6, max_step=1e-4,
+    verbose=True
+):
+    """
+    扫描不同的激波插入位置，记录每个位置的残差。
+    
+    参数:
+        model: DFDModel 实例
+        y0_supersonic: 超声速区的初始状态（Ma > 1）
+        x_start: 起始位置（通常是声点跳跃后的位置）
+        x_end: 积分终点
+        x_shock_min, x_shock_max: 激波插入位置的扫描范围
+        n_scan: 扫描点数
+        target_Ma2: 目标 Ma^2（默认 0.9999）
+        atol, rtol, max_step: 积分器参数
+        verbose: 是否打印信息
+    
+    返回:
+        scan_results: list of dict, 每个元素包含:
+            - x_shock: 激波插入位置
+            - num_residual: 最终状态的分子残差
+            - reached: 是否到达 target_Ma2
+            - x_final: 最终位置
+            - Ma_final: 最终马赫数
+    """
+    x_shock_samples = np.linspace(x_shock_min, x_shock_max, n_scan)
+    scan_results = []
+    
+    for k, x_shock in enumerate(x_shock_samples):
+        try:
+            if verbose:
+                print(f"[scan] x_shock={x_shock:.6e} m ({k+1}/{n_scan})...")
+            
+            # 先积分到激波位置
+            sol_before_shock = solve_ivp(
+                fun=model.rhs,
+                t_span=(x_start, x_shock),
+                y0=y0_supersonic,
+                method="BDF",
+                atol=atol,
+                rtol=rtol,
+                max_step=max_step,
+            )
+            
+            if not sol_before_shock.success:
+                if verbose:
+                    print(f"[scan] x_shock={x_shock:.6e}: 积分到激波位置失败: {sol_before_shock.message}")
+                scan_results.append({
+                    'x_shock': x_shock,
+                    'num_residual': np.nan,
+                    'reached': False,
+                    'x_final': np.nan,
+                    'Ma_final': np.nan,
+                })
+                continue
+            
+            y_shock_before = sol_before_shock.y[:, -1]
+            
+            # 验证激波前状态是超声速的
+            aux_before = model._aux_from_state(y_shock_before)
+            Ma_before_shock = aux_before["Ma"]
+            if Ma_before_shock <= 1.0:
+                if verbose:
+                    print(f"[scan] x_shock={x_shock:.6e}: 激波前 Ma={Ma_before_shock:.6f} <= 1，跳过")
+                scan_results.append({
+                    'x_shock': x_shock,
+                    'num_residual': np.nan,
+                    'reached': False,
+                    'x_final': x_shock,
+                    'Ma_final': Ma_before_shock,
+                })
+                continue
+            
+            # 执行激波跳跃
+            y_shock_after, shock_info = jump_shock_in_supersonic(
+                model, y_shock_before, verbose=False
+            )
+            
+            # 从激波后状态继续积分到 target_Ma2
+            def ma2_reaches_target(x, y):
+                return model.mach2_minus_target(y, target_Ma2=target_Ma2)
+            ma2_reaches_target.terminal = True
+            ma2_reaches_target.direction = 0.0
+            
+            sol_after_shock = solve_ivp(
+                fun=model.rhs,
+                t_span=(x_shock, x_end),
+                y0=y_shock_after,
+                method="BDF",
+                atol=atol,
+                rtol=rtol,
+                max_step=max_step,
+                events=ma2_reaches_target,
+            )
+            
+            if not sol_after_shock.success:
+                if verbose:
+                    print(f"[scan] x_shock={x_shock:.6e}: 激波后积分失败: {sol_after_shock.message}")
+                scan_results.append({
+                    'x_shock': x_shock,
+                    'num_residual': np.nan,
+                    'reached': False,
+                    'x_final': sol_after_shock.t[-1],
+                    'Ma_final': np.nan,
+                })
+                continue
+            
+            # 检查是否到达 target_Ma2
+            if len(sol_after_shock.t_events[0]) > 0:
+                x_final = sol_after_shock.t_events[0][-1]
+                y_final = sol_after_shock.y_events[0][-1]
+                reached = True
+            else:
+                x_final = sol_after_shock.t[-1]
+                y_final = sol_after_shock.y[:, -1]
+                reached = False
+            
+            # 计算从声点跳跃后到最终状态的整个积分过程中的 q_plus_max 和 q_minus_max（用于相对残差）
+            # 这包括：1) 从声点跳跃后到激波前的积分 2) 激波后的积分
+            q_plus_max = 0.0
+            q_minus_max = 0.0
+            
+            # 激波前的积分（从声点跳跃后到激波位置）
+            for i in range(sol_before_shock.y.shape[1]):
+                q_plus, q_minus = model.compute_q_plus_minus(sol_before_shock.y[:, i])
+                q_plus_max = max(q_plus_max, q_plus)
+                q_minus_max = max(q_minus_max, q_minus)
+            
+            # 激波后的积分
+            for i in range(sol_after_shock.y.shape[1]):
+                q_plus, q_minus = model.compute_q_plus_minus(sol_after_shock.y[:, i])
+                q_plus_max = max(q_plus_max, q_plus)
+                q_minus_max = max(q_minus_max, q_minus)
+            
+            # 计算最终状态的相对残差
+            num_residual = model.sonic_residual(y_final, relative=True,
+                                               q_plus_max=q_plus_max, q_minus_max=q_minus_max)
+            aux_final = model._aux_from_state(y_final)
+            Ma_final = aux_final["Ma"]
+            
+            if verbose:
+                print(f"[scan] x_shock={x_shock:.6e}: num_rel={num_residual:.6e}, "
+                      f"Ma={Ma_final:.6f}, reached={reached}")
+            
+            scan_results.append({
+                'x_shock': x_shock,
+                'num_residual': num_residual,
+                'reached': reached,
+                'x_final': x_final,
+                'Ma_final': Ma_final,
+            })
+            
+        except Exception as e:
+            if verbose:
+                print(f"[scan] x_shock={x_shock:.6e}: 出错 {e}")
+            scan_results.append({
+                'x_shock': x_shock,
+                'num_residual': np.nan,
+                'reached': False,
+                'x_final': np.nan,
+                'Ma_final': np.nan,
+            })
+    
+    return scan_results
+
+
+def identify_optimal_shock_intervals(scan_results):
+    """
+    识别有希望的激波插入位置区间（残差局部最小值附近）。
+    
+    参数:
+        scan_results: scan_shock_insertion_positions 的返回结果
+    
+    返回:
+        promising_intervals: list of (x_shock_left, x_shock_right, reason)
+    """
+    promising_intervals = []
+    n = len(scan_results)
+    
+    # 提取有效数据
+    x_shock_list = [r['x_shock'] for r in scan_results]
+    num_residual_list = [r['num_residual'] if np.isfinite(r['num_residual']) else np.nan 
+                        for r in scan_results]
+    
+    # 寻找 num_residual 的局部最小值
+    for i in range(1, n - 1):
+        if not (np.isfinite(num_residual_list[i-1]) and np.isfinite(num_residual_list[i]) and 
+                np.isfinite(num_residual_list[i+1])):
+            continue
+        
+        # 检查是否是局部最小值：中间值小于左右两侧
+        if (num_residual_list[i] < num_residual_list[i-1] and 
+            num_residual_list[i] < num_residual_list[i+1]):
+            # 找到局部最小值，确定搜索区间
+            left_idx = max(0, i - 1)
+            right_idx = min(n - 1, i + 1)
+            
+            # 扩展区间以包含更多点
+            if left_idx > 0:
+                left_idx = left_idx - 1
+            if right_idx < n - 1:
+                right_idx = right_idx + 1
+            
+            x_shock_left = x_shock_list[left_idx]
+            x_shock_right = x_shock_list[right_idx]
+            promising_intervals.append((x_shock_left, x_shock_right, 
+                                      f"局部最小值在 x_shock={x_shock_list[i]:.6e} "
+                                      f"(num={num_residual_list[i]:.6e})"))
+    
+    # 去重和合并重叠区间
+    if promising_intervals:
+        # 按左端点排序
+        promising_intervals.sort(key=lambda x: x[0])
+        
+        # 合并重叠区间
+        merged = []
+        current = promising_intervals[0]
+        for interval in promising_intervals[1:]:
+            if interval[0] <= current[1] * 1.01:  # 允许小的重叠
+                # 重叠，合并
+                current = (current[0], max(current[1], interval[1]), 
+                          f"{current[2]}; {interval[2]}")
+            else:
+                merged.append(current)
+                current = interval
+        merged.append(current)
+        
+        promising_intervals = merged
+    
+    return promising_intervals
+
+
+def refine_shock_insertion_position(
+    model, y0_supersonic, x_start, x_end,
+    x_shock_left, x_shock_right,
+    n_refine=11,
+    target_Ma2=0.9999,
+    atol=1e-8, rtol=1e-6, max_step=1e-4,
+    verbose=True
+):
+    """
+    在指定区间内进行加密搜索，寻找最优激波插入位置。
+    
+    参数:
+        model: DFDModel 实例
+        y0_supersonic: 超声速区的初始状态
+        x_start: 起始位置
+        x_end: 积分终点
+        x_shock_left, x_shock_right: 激波插入位置的搜索区间
+        n_refine: 加密点数
+        target_Ma2: 目标 Ma^2
+        atol, rtol, max_step: 积分器参数
+        verbose: 是否打印信息
+    
+    返回:
+        x_shock_best: 最佳激波插入位置
+        num_residual_best: 最佳残差
+        result_best: 最佳结果的完整信息（与 integrate_with_shock_jump_to_sonic 返回格式相同）
+    """
+    if verbose:
+        print(f"[refine] 在区间 [{x_shock_left:.6e}, {x_shock_right:.6e}] 内搜索...")
+    
+    x_shock_refine = np.linspace(x_shock_left, x_shock_right, n_refine)
+    num_residual_list = []
+    x_shock_valid = []
+    results_list = []
+    
+    for x_shock in x_shock_refine:
+        try:
+            # 先积分到激波位置
+            sol_before_shock = solve_ivp(
+                fun=model.rhs,
+                t_span=(x_start, x_shock),
+                y0=y0_supersonic,
+                method="BDF",
+                atol=atol,
+                rtol=rtol,
+                max_step=max_step,
+            )
+            
+            if not sol_before_shock.success:
+                if verbose:
+                    print(f"[refine] x_shock={x_shock:.6e}: 积分到激波位置失败")
+                continue
+            
+            y_shock_before = sol_before_shock.y[:, -1]
+            
+            # 验证激波前状态是超声速的
+            aux_before = model._aux_from_state(y_shock_before)
+            Ma_before_shock = aux_before["Ma"]
+            if Ma_before_shock <= 1.0:
+                if verbose:
+                    print(f"[refine] x_shock={x_shock:.6e}: 激波前 Ma={Ma_before_shock:.6f} <= 1，跳过")
+                continue
+            
+            # 执行激波跳跃
+            y_shock_after, shock_info = jump_shock_in_supersonic(
+                model, y_shock_before, verbose=False
+            )
+            
+            # 从激波后状态继续积分到 target_Ma2
+            def ma2_reaches_target(x, y):
+                return model.mach2_minus_target(y, target_Ma2=target_Ma2)
+            ma2_reaches_target.terminal = True
+            ma2_reaches_target.direction = 0.0
+            
+            sol_after_shock = solve_ivp(
+                fun=model.rhs,
+                t_span=(x_shock, x_end),
+                y0=y_shock_after,
+                method="BDF",
+                atol=atol,
+                rtol=rtol,
+                max_step=max_step,
+                events=ma2_reaches_target,
+            )
+            
+            if not sol_after_shock.success:
+                if verbose:
+                    print(f"[refine] x_shock={x_shock:.6e}: 激波后积分失败")
+                continue
+            
+            # 检查是否到达 target_Ma2
+            if len(sol_after_shock.t_events[0]) > 0:
+                x_final = sol_after_shock.t_events[0][-1]
+                y_final = sol_after_shock.y_events[0][-1]
+                reached = True
+            else:
+                x_final = sol_after_shock.t[-1]
+                y_final = sol_after_shock.y[:, -1]
+                reached = False
+            
+            # 计算从声点跳跃后到最终状态的整个积分过程中的 q_plus_max 和 q_minus_max（用于相对残差）
+            # 这包括：1) 从声点跳跃后到激波前的积分 2) 激波后的积分
+            q_plus_max = 0.0
+            q_minus_max = 0.0
+            
+            # 激波前的积分（从声点跳跃后到激波位置）
+            for i in range(sol_before_shock.y.shape[1]):
+                q_plus, q_minus = model.compute_q_plus_minus(sol_before_shock.y[:, i])
+                q_plus_max = max(q_plus_max, q_plus)
+                q_minus_max = max(q_minus_max, q_minus)
+            
+            # 激波后的积分
+            for i in range(sol_after_shock.y.shape[1]):
+                q_plus, q_minus = model.compute_q_plus_minus(sol_after_shock.y[:, i])
+                q_plus_max = max(q_plus_max, q_plus)
+                q_minus_max = max(q_minus_max, q_minus)
+            
+            # 计算最终状态的相对残差
+            num_residual = model.sonic_residual(y_final, relative=True,
+                                               q_plus_max=q_plus_max, q_minus_max=q_minus_max)
+            
+            num_residual_list.append(num_residual)
+            x_shock_valid.append(x_shock)
+            results_list.append((
+                sol_before_shock, x_shock, y_shock_before, y_shock_after,
+                shock_info, sol_after_shock, x_final, y_final, num_residual
+            ))
+            
+            if verbose:
+                aux_final = model._aux_from_state(y_final)
+                Ma_final = aux_final["Ma"]
+                print(f"[refine] x_shock={x_shock:.6e}: num_rel={num_residual:.6e}, "
+                      f"Ma={Ma_final:.6f}, reached={reached}")
+            
+        except Exception as e:
+            if verbose:
+                print(f"[refine] x_shock={x_shock:.6e}: 出错 {e}")
+            continue
+    
+    if len(x_shock_valid) == 0:
+        if verbose:
+            print(f"[refine] 区间内没有有效点")
+        return None, None, None
+    
+    # 寻找最小残差点
+    best_idx = np.argmin([abs(r) for r in num_residual_list])
+    x_shock_best = x_shock_valid[best_idx]
+    num_residual_best = num_residual_list[best_idx]
+    result_best = results_list[best_idx]
+    
+    if verbose:
+        print(f"[refine] 最佳结果: x_shock={x_shock_best:.6e}, num={num_residual_best:.6e}")
+    
+    return x_shock_best, num_residual_best, result_best
+
+
+def auto_search_optimal_shock_position(
+    model, y0_supersonic, x_start, x_end,
+    x_shock_min, x_shock_max,
+    n_scan=20, n_refine=11,
+    target_Ma2=0.9999,
+    atol=1e-8, rtol=1e-6, max_step=1e-4,
+    verbose=True
+):
+    """
+    自动搜索最优激波插入位置：先粗扫描，再在局部最小值附近加密搜索。
+    
+    参数:
+        model: DFDModel 实例
+        y0_supersonic: 超声速区的初始状态
+        x_start: 起始位置
+        x_end: 积分终点
+        x_shock_min, x_shock_max: 激波插入位置的搜索范围
+        n_scan: 粗扫描点数
+        n_refine: 每个有希望区间内的加密点数
+        target_Ma2: 目标 Ma^2
+        atol, rtol, max_step: 积分器参数
+        verbose: 是否打印信息
+    
+    返回:
+        x_shock_best: 最佳激波插入位置
+        num_residual_best: 最佳残差
+        result_best: 最佳结果的完整信息
+    """
+    if verbose:
+        print("=" * 60)
+        print("第一步：粗扫描激波插入位置...")
+        print("=" * 60)
+    
+    # 第一步：粗扫描
+    scan_results = scan_shock_insertion_positions(
+        model, y0_supersonic, x_start, x_end,
+        x_shock_min, x_shock_max, n_scan=n_scan,
+        target_Ma2=target_Ma2,
+        atol=atol, rtol=rtol, max_step=max_step,
+        verbose=verbose
+    )
+    
+    if verbose:
+        print("\n" + "=" * 60)
+        print("第二步：识别有希望的区间...")
+        print("=" * 60)
+    
+    # 第二步：识别有希望的区间
+    promising_intervals = identify_optimal_shock_intervals(scan_results)
+    
+    if not promising_intervals:
+        if verbose:
+            print("未找到有希望的区间，使用扫描结果中的最佳值")
+        # 找到扫描结果中的最佳值
+        valid_results = [r for r in scan_results if np.isfinite(r['num_residual'])]
+        if not valid_results:
+            return None, None, None
+        
+        best_result = min(valid_results, key=lambda r: abs(r['num_residual']))
+        x_shock_best = best_result['x_shock']
+        num_residual_best = best_result['num_residual']
+        
+        # 重新计算完整结果
+        if verbose:
+            print(f"使用最佳扫描结果: x_shock={x_shock_best:.6e}, num={num_residual_best:.6e}")
+        
+        result_best = integrate_with_shock_jump_to_sonic(
+            model, y0_supersonic, x_shock=x_start, x_end=x_end,
+            target_Ma2=target_Ma2,
+            shock_insert_x=x_shock_best,
+            atol=atol, rtol=rtol, max_step=max_step,
+            verbose=False
+        )
+        
+        return x_shock_best, num_residual_best, result_best
+    
+    if verbose:
+        print(f"\n找到 {len(promising_intervals)} 个有希望的区间：")
+        for idx, (x_left, x_right, reason) in enumerate(promising_intervals):
+            print(f"  区间 {idx+1}: [{x_left:.6e}, {x_right:.6e}] - {reason}")
+    
+    if verbose:
+        print("\n" + "=" * 60)
+        print("第三步：在识别出的区间内进行加密搜索...")
+        print("=" * 60)
+    
+    # 第三步：在每个有希望的区间内加密搜索
+    x_shock_best = None
+    num_residual_best = np.inf
+    result_best = None
+    
+    for idx, (x_shock_left, x_shock_right, reason) in enumerate(promising_intervals):
+        if verbose:
+            print(f"\n--- 处理区间 {idx+1}: [{x_shock_left:.6e}, {x_shock_right:.6e}] ---")
+        
+        x_shock_refined, num_residual_refined, result_refined = refine_shock_insertion_position(
+            model, y0_supersonic, x_start, x_end,
+            x_shock_left, x_shock_right, n_refine=n_refine,
+            target_Ma2=target_Ma2,
+            atol=atol, rtol=rtol, max_step=max_step,
+            verbose=verbose
+        )
+        
+        if x_shock_refined is not None and abs(num_residual_refined) < abs(num_residual_best):
+            x_shock_best = x_shock_refined
+            num_residual_best = num_residual_refined
+            result_best = result_refined
+    
+    if verbose:
+        print("\n" + "=" * 60)
+        print("搜索完成")
+        print("=" * 60)
+        if x_shock_best is not None:
+            print(f"最佳激波插入位置: x_shock = {x_shock_best:.6e} m")
+            print(f"最佳残差: num_rel = {num_residual_best:.6e}")
+        else:
+            print("未找到有效的最佳位置")
+    
+    return x_shock_best, num_residual_best, result_best
+
+
 def jump_through_sonic_point(
     model,
     u1_CJ,
@@ -328,9 +1118,18 @@ def jump_through_sonic_point(
     Ma_threshold=1.001,         # 监控阈值
     atol=1e-8, rtol=1e-6, max_step=1e-4,
     verbose=True,
+    insert_shock_in_supersonic=False,  # 是否在超声速区插入激波
+    shock_insert_x=None,  # 激波插入位置（如果为 None，则在声点跳跃后立即插入）
+    target_Ma2_final=0.9999,  # 激波后积分的目标 Ma^2
+    auto_search_shock_position=False,  # 是否自动搜索最优激波插入位置
+    x_shock_min=None,  # 激波插入位置搜索范围的最小值
+    x_shock_max=None,  # 激波插入位置搜索范围的最大值
+    n_scan_shock=20,  # 激波位置扫描点数
+    n_refine_shock=11,  # 激波位置加密点数
 ):
     """
     主函数：从给定的波速开始，积分到声点，执行跳跃，然后继续积分。
+    可选：在超声速区插入激波跳跃，然后积分到 target_Ma2_final。
     
     参数:
         model: DFDModel 实例
@@ -344,6 +1143,16 @@ def jump_through_sonic_point(
         Ma_threshold: 监控阈值，如果 Ma 回到此值以下就打印
         atol, rtol, max_step: 积分器参数
         verbose: 是否打印详细信息
+        insert_shock_in_supersonic: 是否在超声速区插入激波跳跃（默认 False）
+        shock_insert_x: 激波插入位置（如果为 None，则在声点跳跃后立即插入）
+        target_Ma2_final: 激波后积分的目标 Ma^2（默认 0.9999）
+        auto_search_shock_position: 是否自动搜索最优激波插入位置（默认 False）
+            当启用时，会先执行不插入激波的积分，找到 Ma 回到 1 的位置，
+            然后在声点跳跃位置和 Ma 回到 1 的位置之间搜索最优激波插入位置
+        x_shock_min: 激波插入位置搜索范围的最小值（如果为 None，则从声点位置开始）
+        x_shock_max: 激波插入位置搜索范围的最大值（如果为 None，则自动找到 Ma 回到 1 的位置）
+        n_scan_shock: 激波位置扫描点数（默认 20）
+        n_refine_shock: 激波位置加密点数（默认 11）
     
     返回:
         sol_before: 跳跃前的积分解
@@ -351,7 +1160,11 @@ def jump_through_sonic_point(
         y_sonic_before: 声点处跳跃前的状态
         y_sonic_after: 声点处跳跃后的状态
         jump_info: 跳跃信息字典
-        sol_after: 跳跃后的积分解
+        sol_after: 跳跃后的积分解（如果 insert_shock_in_supersonic=False）
+        或者：
+        (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
+         shock_info, sol_after_shock, x_final, y_final, num_residual)
+        如果 insert_shock_in_supersonic=True
     """
     if verbose:
         print("=" * 60)
@@ -401,22 +1214,136 @@ def jump_through_sonic_point(
     )
     
     # 步骤3：从跳跃后的状态继续积分
-    if verbose:
-        print("\n步骤3: 从跳跃后状态继续积分...")
-    
-    sol_after = integrate_after_jump(
-        model, y_sonic_after, x_start=x_sonic, x_end=x_end,
-        Ma_threshold=Ma_threshold,
-        atol=atol, rtol=rtol, max_step=max_step,
-        verbose=verbose
-    )
-    
-    if verbose:
-        print("\n" + "=" * 60)
-        print("计算完成")
-        print("=" * 60)
-    
-    return sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info, sol_after
+    if insert_shock_in_supersonic:
+        # 在超声速区插入激波跳跃，然后积分到 target_Ma2_final
+        if auto_search_shock_position:
+            # 自动搜索最优激波插入位置
+            if verbose:
+                print("\n步骤3a: 先执行不插入激波的积分，找到 Ma 回到 1 的位置...")
+            
+            # 先执行不插入激波的积分，找到 Ma 回到 1 的位置
+            def ma_returns_to_one(x, y):
+                aux = model._aux_from_state(y)
+                Ma = aux["Ma"]
+                return Ma - 1.0
+            ma_returns_to_one.terminal = True
+            ma_returns_to_one.direction = -1.0  # 只检测从大到小的穿越
+            
+            sol_no_shock = solve_ivp(
+                fun=model.rhs,
+                t_span=(x_sonic, x_end),
+                y0=y_sonic_after,
+                method="BDF",
+                atol=atol,
+                rtol=rtol,
+                max_step=max_step,
+                events=ma_returns_to_one,
+            )
+            
+            if not sol_no_shock.success:
+                raise RuntimeError(f"不插入激波的积分失败: {sol_no_shock.message}")
+            
+            # 检查是否检测到 Ma 回到 1 的事件
+            if len(sol_no_shock.t_events[0]) > 0:
+                x_ma_returns_to_one = sol_no_shock.t_events[0][0]
+                y_ma_returns_to_one = sol_no_shock.y_events[0][0]
+                aux_ma_one = model._aux_from_state(y_ma_returns_to_one)
+                Ma_at_one = aux_ma_one["Ma"]
+                
+                if verbose:
+                    print(f"  检测到 Ma 回到 1: x = {x_ma_returns_to_one:.6e} m, Ma = {Ma_at_one:.6f}")
+                
+                # 确定搜索范围：从声点位置到 Ma 回到 1 的位置
+                if x_shock_min is None:
+                    x_shock_min = x_sonic
+                if x_shock_max is None:
+                    x_shock_max = x_ma_returns_to_one
+                else:
+                    # 如果用户指定了 x_shock_max，确保不超过 Ma 回到 1 的位置
+                    x_shock_max = min(x_shock_max, x_ma_returns_to_one)
+            else:
+                # 如果没有检测到 Ma 回到 1，使用积分终点或用户指定的范围
+                x_ma_returns_to_one = sol_no_shock.t[-1]
+                aux_end = model._aux_from_state(sol_no_shock.y[:, -1])
+                Ma_end = aux_end["Ma"]
+                
+                if verbose:
+                    print(f"  警告: 在积分区间内 Ma 未回到 1，积分到 x = {x_ma_returns_to_one:.6e} m, Ma = {Ma_end:.6f}")
+                    print(f"  将使用积分终点或用户指定的范围作为搜索上限")
+                
+                if x_shock_min is None:
+                    x_shock_min = x_sonic
+                if x_shock_max is None:
+                    x_shock_max = x_ma_returns_to_one
+            
+            if verbose:
+                print(f"\n步骤3b: 在区间 [{x_shock_min:.6e}, {x_shock_max:.6e}] 内自动搜索最优激波插入位置...")
+            
+            x_shock_best, num_residual_best, result_best = auto_search_optimal_shock_position(
+                model, y_sonic_after, x_start=x_sonic, x_end=x_end,
+                x_shock_min=x_shock_min, x_shock_max=x_shock_max,
+                n_scan=n_scan_shock, n_refine=n_refine_shock,
+                target_Ma2=target_Ma2_final,
+                atol=atol, rtol=rtol, max_step=max_step,
+                verbose=verbose
+            )
+            
+            if x_shock_best is None:
+                raise RuntimeError("自动搜索未找到有效的激波插入位置")
+            
+            (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
+             shock_info, sol_after_shock, x_final, y_final, num_residual) = result_best
+            
+            if verbose:
+                print("\n" + "=" * 60)
+                print("计算完成（包含自动搜索的激波跳跃）")
+                print("=" * 60)
+                print(f"最优激波位置: x_shock = {x_shock_actual:.6e} m")
+                print(f"最优残差: num_rel = {num_residual:.6e}")
+        else:
+            # 使用指定的激波插入位置
+            if verbose:
+                print("\n步骤3: 在超声速区插入激波跳跃...")
+            
+            if shock_insert_x is None:
+                shock_insert_x = x_sonic  # 在声点跳跃后立即插入激波
+            
+            (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
+             shock_info, sol_after_shock, x_final, y_final, num_residual) = \
+                integrate_with_shock_jump_to_sonic(
+                    model, y_sonic_after, x_shock=x_sonic, x_end=x_end,
+                    target_Ma2=target_Ma2_final,
+                    shock_insert_x=shock_insert_x,
+                    atol=atol, rtol=rtol, max_step=max_step,
+                    verbose=verbose
+                )
+            
+            if verbose:
+                print("\n" + "=" * 60)
+                print("计算完成（包含激波跳跃）")
+                print("=" * 60)
+        
+        return (sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info,
+                sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
+                shock_info, sol_after_shock, x_final, y_final, num_residual)
+    else:
+        # 原来的逻辑：只继续积分，监控 Ma
+        if verbose:
+            print("\n步骤3: 从跳跃后状态继续积分...")
+        
+        sol_after = integrate_after_jump(
+            model, y_sonic_after, x_start=x_sonic, x_end=x_end,
+            Ma_threshold=Ma_threshold,
+            atol=atol, rtol=rtol, max_step=max_step,
+            verbose=verbose
+        )
+        
+        if verbose:
+            print("\n" + "=" * 60)
+            print("计算完成")
+            print("=" * 60)
+        
+        return sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info, sol_after
 
 
 # ----------------------------------------------------------------------
@@ -425,7 +1352,7 @@ def jump_through_sonic_point(
 if __name__ == "__main__":
     # 示例：使用与 mainfunction.py 相同的参数
     d_p0_input = 2.8e-6
-    phi_Al_input = 0.2
+    phi_Al_input = 0.4
     phi_H2_input = 0.6
     X_O2_ox_input = 0.21
     p1 = 1.0e5
@@ -477,27 +1404,126 @@ if __name__ == "__main__":
     
     # 假设你已经从 shooting 方法得到了一个波速（这里用示例值）
     # 实际使用时，应该从 mainfunction.py 或 solution_auto_search.py 获得
-    print("\n注意：这里使用示例波速，实际使用时请从 shooting 方法获得")
-    u1_CJ_example = 1727.35  # 示例值，请替换为实际值
+    print("\n以下为solution_auto_search.py获得的波速")
+    u1_CJ_example = 1700.157464658808  # 示例值，请替换为实际值
     
-    # 执行跳跃计算
+    # 执行跳跃计算（包含激波跳跃功能）
     try:
-        sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info, sol_after = \
-            jump_through_sonic_point(
-                model,
-                u1_CJ_example,
-                rho1, p1,
-                N_p1, m_p1, u_p1, T_p1,
-                Y1_dict,
-                x_end=2.0,
-                target_Ma2_before=0.9999,
-                target_Ma_after=1.01,
-                Ma_threshold=1.,
-                atol=1e-9, rtol=1e-7, max_step=1e-4,
-                verbose=True,
-            )
+        # 使用新功能：自动搜索最优激波插入位置，然后积分到 Ma=0.9999
+        result = jump_through_sonic_point(
+            model,
+            u1_CJ_example,
+            rho1, p1,
+            N_p1, m_p1, u_p1, T_p1,
+            Y1_dict,
+            x_end=2.0,
+            target_Ma2_before=0.9999,
+            target_Ma_after=1.0005,
+            Ma_threshold=1.,
+            atol=1e-9, rtol=1e-7, max_step=1e-4,
+            verbose=True,
+            insert_shock_in_supersonic=True,  # 启用激波跳跃功能
+            auto_search_shock_position=True,  # 启用自动搜索最优激波位置
+            x_shock_min=None,  # 自动从声点位置开始
+            x_shock_max=None,  # 自动确定搜索范围
+            n_scan_shock=60,  # 粗扫描点数
+            n_refine_shock=11,  # 加密点数
+            target_Ma2_final=0.9999,  # 激波后积分到 Ma^2 = 0.9999
+        )
         
-        print("\n成功完成声速点跳跃计算！")
+        # 解包结果
+        (sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info,
+         sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
+         shock_info, sol_after_shock, x_final, y_final, num_residual) = result
+        
+        print("\n成功完成声速点跳跃和激波跳跃计算！")
+        print(f"\n最终结果:")
+        print(f"  激波位置: x = {x_shock_actual:.6e} m")
+        print(f"  最终位置: x = {x_final:.6e} m")
+        print(f"  最终 Ma^2 = {model._aux_from_state(y_final)['Ma']**2:.6f}")
+        print(f"  相对残差 num_rel = {num_residual:.6e}")
+        
+        # 绘制 Ma 数图
+        print("\n正在绘制 Ma 数图...")
+        
+        # 从声点跳跃前的解中提取 Ma
+        Ma_before_sonic = []
+        x_before_sonic = sol_before.t
+        for i in range(len(x_before_sonic)):
+            aux = model._aux_from_state(sol_before.y[:, i])
+            Ma_before_sonic.append(aux["Ma"])
+        Ma_before_sonic = np.array(Ma_before_sonic)
+        
+        # 从激波前的解中提取 Ma（如果有）
+        Ma_before_shock = []
+        x_before_shock = []
+        if sol_before_shock is not None:
+            x_before_shock = sol_before_shock.t
+            for i in range(len(x_before_shock)):
+                aux = model._aux_from_state(sol_before_shock.y[:, i])
+                Ma_before_shock.append(aux["Ma"])
+            Ma_before_shock = np.array(Ma_before_shock)
+        
+        # 从激波后的解中提取 Ma
+        Ma_after_shock = []
+        x_after_shock = sol_after_shock.t
+        for i in range(len(x_after_shock)):
+            aux = model._aux_from_state(sol_after_shock.y[:, i])
+            Ma_after_shock.append(aux["Ma"])
+        Ma_after_shock = np.array(Ma_after_shock)
+        
+        # 绘制图形
+        plt.figure(figsize=(12, 7))
+        plt.plot(x_before_sonic, Ma_before_sonic, 'b-', linewidth=2, label='Before sonic jump (Ma < 1)')
+        
+        if len(x_before_shock) > 0:
+            plt.plot(x_before_shock, Ma_before_shock, 'r-', linewidth=2, label='After sonic jump, before shock (Ma > 1)')
+        
+        plt.plot(x_after_shock, Ma_after_shock, 'g-', linewidth=2, label='After shock jump (Ma < 1)')
+        
+        # 标记声速点
+        aux_sonic_before = model._aux_from_state(y_sonic_before)
+        Ma_sonic_before = aux_sonic_before["Ma"]
+        aux_sonic_after = model._aux_from_state(y_sonic_after)
+        Ma_sonic_after = aux_sonic_after["Ma"]
+        
+        plt.plot(x_sonic, Ma_sonic_before, 'go', markersize=10, 
+                label=f'Sonic point (before jump, Ma={Ma_sonic_before:.4f})')
+        plt.plot(x_sonic, Ma_sonic_after, 'mo', markersize=10, 
+                label=f'Sonic point (after jump, Ma={Ma_sonic_after:.4f})')
+        
+        # 标记激波位置
+        aux_shock_before = model._aux_from_state(y_shock_before)
+        Ma_shock_before = aux_shock_before["Ma"]
+        aux_shock_after = model._aux_from_state(y_shock_after)
+        Ma_shock_after = aux_shock_after["Ma"]
+        
+        plt.plot(x_shock_actual, Ma_shock_before, 'rs', markersize=10, 
+                label=f'Shock (before, Ma={Ma_shock_before:.4f})')
+        plt.plot(x_shock_actual, Ma_shock_after, 'gs', markersize=10, 
+                label=f'Shock (after, Ma={Ma_shock_after:.4f})')
+        
+        # 标记最终点
+        aux_final = model._aux_from_state(y_final)
+        Ma_final = aux_final["Ma"]
+        plt.plot(x_final, Ma_final, 'k*', markersize=15, 
+                label=f'Final (Ma={Ma_final:.4f}, num={num_residual:.2e})')
+        
+        # 添加 Ma=1 参考线
+        plt.axhline(y=1.0, color='k', linestyle='--', linewidth=1, alpha=0.5, label='Ma = 1')
+        
+        plt.xlabel('position x [m]', fontsize=12)
+        plt.ylabel('Ma', fontsize=12)
+        plt.legend(loc='best', fontsize=9)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        
+        # 保存图片
+        plt.savefig('Ma_profile.png', dpi=300, bbox_inches='tight')
+        print("Ma 数图已保存为 'Ma_profile.png'")
+        
+        # 显示图片
+        plt.show()
         
     except Exception as e:
         print(f"\n计算失败: {e}")
