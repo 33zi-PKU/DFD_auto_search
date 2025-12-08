@@ -576,7 +576,9 @@ def refine_in_subinterval(
     x_end=0.05,
     atol=1e-8, rtol=1e-6, max_step=1e-4,
     verbose=True,
-    use_relative_residual=True
+    use_relative_residual=True,
+    recursion_depth=0,
+    max_recursion_depth=2
 ):
     """
     在指定的子区间内进行加密搜索，寻找最优解。
@@ -597,6 +599,10 @@ def refine_in_subinterval(
     resid_refine = []
     u1_valid = []
     reached_valid = []
+    
+    # 记录所有点的 Ma_max（即使 reached=False），用于判断是否需要继续搜索
+    u1_ma_max_list = []  # (u1, Ma_max) 列表
+    ma_max_threshold = 0.99  # Ma_max 接近1的阈值
     
     # 提前检测：如果连续多个点都 reached=False，提前停止
     consecutive_failed = 0
@@ -629,14 +635,19 @@ def refine_in_subinterval(
                 continue
             
             if not reached:
+                # 计算最大 Ma
+                Ma_max = -1.0
+                for i in range(sol.y.shape[1]):
+                    aux_i = model._aux_from_state(sol.y[:, i])
+                    Ma_i = aux_i["Ma"]
+                    if Ma_i > Ma_max:
+                        Ma_max = Ma_i
+                
+                # 记录 Ma_max 接近1的点
+                if Ma_max > ma_max_threshold:
+                    u1_ma_max_list.append((u1, Ma_max))
+                
                 if verbose:
-                    # 计算最大 Ma
-                    Ma_max = -1.0
-                    for i in range(sol.y.shape[1]):
-                        aux_i = model._aux_from_state(sol.y[:, i])
-                        Ma_i = aux_i["Ma"]
-                        if Ma_i > Ma_max:
-                            Ma_max = Ma_i
                     print(f"[子区间加密搜索] u1={u1:.6f}: 成功积分到 x={sol.t[-1]:.6e}，"
                           f"但 Ma^2 始终未达到 {mf.TARGET_MA2:g}；Ma_max = {Ma_max:.12f}")
                 reached_valid.append(False)
@@ -667,7 +678,43 @@ def refine_in_subinterval(
                 break
             continue
     
+    # 如果有效点不足，但存在 Ma_max 接近1的点，应该在 Ma_max 最大的点附近继续搜索
     if len(u1_valid) < 2:
+        if u1_ma_max_list:
+            # 找到 Ma_max 最大的点
+            u1_ma_max_list.sort(key=lambda x: x[1], reverse=True)  # 按 Ma_max 降序排序
+            best_u1_ma, best_ma_max = u1_ma_max_list[0]
+            
+            if verbose:
+                print(f"[子区间加密搜索] 虽然所有点都 reached=False，但发现 Ma_max 接近1的点："
+                      f"u1={best_u1_ma:.6f} 处 Ma_max={best_ma_max:.12f}")
+                print(f"[子区间加密搜索] 建议在 u1={best_u1_ma:.6f} 左侧（更小的 u1 值）继续搜索")
+            
+            # 在 Ma_max 最大的点左侧继续搜索（更小的 u1 值）
+            # 创建一个新的搜索区间：从 best_u1_ma 左侧开始
+            search_range_left = (u1_right - u1_left) * 0.5  # 搜索范围
+            u1_new_left = max(u1_left, best_u1_ma - search_range_left)
+            u1_new_right = best_u1_ma
+            
+            if u1_new_left < u1_new_right and recursion_depth < max_recursion_depth:
+                if verbose:
+                    print(f"[子区间加密搜索] 在新区间 [{u1_new_left:.6f}, {u1_new_right:.6f}] 内继续搜索...")
+                
+                # 递归调用，在新区间内继续搜索
+                u1_refined, sol_refined, x_sonic_refined, y_sonic_refined, num_rel_refined = refine_in_subinterval(
+                    model, rho1, p1, N_p1, m_p1, u_p1, T_p1, Y1_dict,
+                    u1_new_left, u1_new_right, n_refine=n_refine,
+                    x_end=x_end, atol=atol, rtol=rtol, max_step=max_step,
+                    verbose=verbose, use_relative_residual=use_relative_residual,
+                    recursion_depth=recursion_depth + 1, max_recursion_depth=max_recursion_depth
+                )
+                
+                if u1_refined is not None:
+                    return u1_refined, sol_refined, x_sonic_refined, y_sonic_refined, num_rel_refined
+            elif recursion_depth >= max_recursion_depth:
+                if verbose:
+                    print(f"[子区间加密搜索] 已达到最大递归深度 {max_recursion_depth}，停止递归搜索")
+        
         if verbose:
             print(f"[子区间加密搜索] 区间内有效点不足，无法精修")
         return None, None, None, None, None
@@ -1016,7 +1063,46 @@ def auto_search_CJ_solutions(
     
     if not promising_intervals:
         print("未找到有希望的区间")
-        return [], []
+        # 尝试从粗扫描结果中找到最佳解（即使没有明显的拐点）
+        valid_results = [r for r in scan_results if r.get('reached', False) and np.isfinite(r.get('num_rel', np.nan))]
+        if valid_results:
+            print(f"从粗扫描结果中找到 {len(valid_results)} 个有效解，选择 num_rel 最小的...")
+            # 选择 num_rel 最小的解
+            best_result = min(valid_results, key=lambda r: abs(r.get('num_rel', np.inf)))
+            u1_best = best_result['u1']
+            num_rel_best = best_result['num_rel']
+            print(f"最佳解: u1 = {u1_best:.6f} m/s, num_rel = {num_rel_best:.6e}")
+            
+            # 重新积分以获取完整解
+            u_p1_local = u1_best
+            y0 = mf.make_post_shock_initial_state(
+                model, rho1, p1, u1_best,
+                N_p1, m_p1, u_p1_local, T_p1,
+                Y1_dict
+            )
+            sol_root, x_sonic_root, y_sonic_root, reached_root, q_plus_max_root, q_minus_max_root = mf.integrate_to_sonic(
+                model, y0, x_start=0.0, x_end=x_end,
+                target_Ma2=mf.TARGET_MA2,
+                atol=atol, rtol=rtol, max_step=max_step
+            )
+            
+            if sol_root.success and reached_root:
+                return [u1_best], [(sol_root, x_sonic_root, y_sonic_root)]
+            else:
+                print("警告：重新积分失败")
+                return [], []
+        else:
+            print("粗扫描结果中也没有有效解")
+            # 提供诊断信息
+            reached_count = sum(1 for r in scan_results if r.get('reached', False))
+            valid_num_rel_count = sum(1 for r in scan_results if np.isfinite(r.get('num_rel', np.nan)))
+            print(f"诊断信息: 粗扫描共 {len(scan_results)} 个点，其中 reached=True 的点有 {reached_count} 个，")
+            print(f"          num_rel 有效的点有 {valid_num_rel_count} 个")
+            if reached_count == 0:
+                print("          → 所有点都未能到达声点，可能需要扩大波速搜索范围或检查模型参数")
+            elif valid_num_rel_count == 0:
+                print("          → 所有点的 num_rel 都是 NaN，可能是计算过程中出现问题")
+            return [], []
     
     print(f"\n找到 {len(promising_intervals)} 个有希望的区间：")
     for idx, (u1_left, u1_right, reason) in enumerate(promising_intervals):
@@ -1040,23 +1126,43 @@ def auto_search_CJ_solutions(
         )
         
         # 对每个找到的根，根据扫描结果进行二次精准搜索
+        # 目标范围：num_rel 在 1e-5 到 3e-5 之间
+        target_num_rel_min = 1e-5
+        target_num_rel_max = 3e-5
+        target_num_rel_center = (target_num_rel_min + target_num_rel_max) / 2.0  # 2e-5
+        
         for root_idx, (u1_root, (sol_root, x_sonic_root, y_sonic_root)) in enumerate(
             zip(roots, solutions)
         ):
-            # 计算当前残差
-            q_plus_init, q_minus_init = model.compute_q_plus_minus(y_sonic_root)
-            num_rel_init = model.sonic_residual(y_sonic_root, relative=True,
-                                                q_plus_max=q_plus_init, q_minus_max=q_minus_init)
+            # 计算当前残差（使用整个积分过程中的全局最大值）
+            q_plus_max_init = 0.0
+            q_minus_max_init = 0.0
+            for i in range(sol_root.y.shape[1]):
+                q_plus, q_minus = model.compute_q_plus_minus(sol_root.y[:, i])
+                q_plus_max_init = max(q_plus_max_init, q_plus)
+                q_minus_max_init = max(q_minus_max_init, q_minus)
             
-            if num_rel_init < 1e-5:
+            num_rel_init = model.sonic_residual(y_sonic_root, relative=True,
+                                                q_plus_max=q_plus_max_init, q_minus_max=q_minus_max_init)
+            
+            # 如果已经在目标范围内，接受并跳过进一步优化
+            if target_num_rel_min <= num_rel_init <= target_num_rel_max:
                 if verbose:
-                    print(f"[二次精准搜索] 解 {root_idx+1} 已满足条件 (num_rel < 1e-5)，跳过")
+                    print(f"[二次精准搜索] 解 {root_idx+1} 已在目标范围内 ({target_num_rel_min:.1e} <= num_rel={num_rel_init:.6e} <= {target_num_rel_max:.1e})，接受")
+                all_roots.append(u1_root)
+                all_solutions.append((sol_root, x_sonic_root, y_sonic_root))
+                continue
+            
+            # 如果 num_rel 过小，标记但暂时接受（用户说"过小的也不好"，但先保留）
+            if num_rel_init < target_num_rel_min:
+                if verbose:
+                    print(f"[二次精准搜索] 解 {root_idx+1} num_rel={num_rel_init:.6e} < {target_num_rel_min:.1e} (过小)，但仍接受")
                 all_roots.append(u1_root)
                 all_solutions.append((sol_root, x_sonic_root, y_sonic_root))
                 continue
             
             # 根据扫描结果识别需要进一步搜索的子区间
-            refinement_intervals = identify_refinement_intervals(scan_results, target_num_rel=1e-5)
+            refinement_intervals = identify_refinement_intervals(scan_results, target_num_rel=target_num_rel_center)
             
             if not refinement_intervals:
                 if verbose:
@@ -1068,7 +1174,7 @@ def auto_search_CJ_solutions(
             if verbose:
                 print(f"[二次精准搜索] 解 {root_idx+1}: 识别出 {len(refinement_intervals)} 个子区间需要加密搜索")
             
-            # 在每个子区间内进行加密搜索，迭代直到达到目标
+            # 在每个子区间内进行加密搜索，迭代直到达到目标范围
             u1_current = u1_root
             sol_current = sol_root
             x_sonic_current = x_sonic_root
@@ -1077,7 +1183,8 @@ def auto_search_CJ_solutions(
             iteration_count = 0
             max_iterations = 8
             
-            while num_rel_current >= 1e-5 and iteration_count < max_iterations:
+            # 迭代条件：如果 num_rel 不在目标范围内，继续迭代
+            while not (target_num_rel_min <= num_rel_current <= target_num_rel_max) and iteration_count < max_iterations:
                 iteration_count += 1
                 
                 if verbose:
@@ -1089,6 +1196,8 @@ def auto_search_CJ_solutions(
                 best_x_sonic = None
                 best_y_sonic = None
                 best_num_rel = num_rel_current
+                # 计算当前解与目标范围中值的距离
+                best_distance = abs(num_rel_current - target_num_rel_center)
                 
                 for u1_left_sub, u1_right_sub, reason_sub in refinement_intervals:
                     if verbose:
@@ -1101,15 +1210,37 @@ def auto_search_CJ_solutions(
                         verbose=verbose, use_relative_residual=use_relative_residual
                     )
                     
-                    if u1_refined is not None and num_rel_refined < best_num_rel:
-                        best_u1 = u1_refined
-                        best_sol = sol_refined
-                        best_x_sonic = x_sonic_refined
-                        best_y_sonic = y_sonic_refined
-                        best_num_rel = num_rel_refined
+                    if u1_refined is not None:
+                        # 计算与目标范围中值的距离
+                        distance = abs(num_rel_refined - target_num_rel_center)
+                        # 优先选择在目标范围内的解，其次选择距离目标中值更近的解
+                        in_target_range = target_num_rel_min <= num_rel_refined <= target_num_rel_max
+                        current_in_range = target_num_rel_min <= best_num_rel <= target_num_rel_max
+                        
+                        is_better = False
+                        if in_target_range and not current_in_range:
+                            # 新解在目标范围内，当前解不在，选择新解
+                            is_better = True
+                        elif not in_target_range and current_in_range:
+                            # 新解不在目标范围内，当前解在，保持当前解
+                            is_better = False
+                        elif in_target_range and current_in_range:
+                            # 两者都在目标范围内，选择距离中值更近的
+                            is_better = distance < best_distance
+                        else:
+                            # 两者都不在目标范围内，选择距离中值更近的
+                            is_better = distance < best_distance
+                        
+                        if is_better:
+                            best_u1 = u1_refined
+                            best_sol = sol_refined
+                            best_x_sonic = x_sonic_refined
+                            best_y_sonic = y_sonic_refined
+                            best_num_rel = num_rel_refined
+                            best_distance = distance
                 
-                # 检查是否找到更好的解
-                if best_u1 is not None and best_num_rel < num_rel_current:
+                # 检查是否找到更好的解（更接近目标范围）
+                if best_u1 is not None and best_distance < abs(num_rel_current - target_num_rel_center):
                     num_rel_old = num_rel_current
                     u1_current = best_u1
                     sol_current = best_sol
@@ -1118,12 +1249,12 @@ def auto_search_CJ_solutions(
                     num_rel_current = best_num_rel
                     
                     if verbose:
-                        print(f"[二次精准搜索] 改进: num_rel 从 {num_rel_old:.6e} 降至 {num_rel_current:.6e}")
+                        print(f"[二次精准搜索] 改进: num_rel 从 {num_rel_old:.6e} 变为 {num_rel_current:.6e}")
                     
-                    # 如果已达到目标，停止
-                    if num_rel_current < 1e-5:
+                    # 如果已达到目标范围，停止
+                    if target_num_rel_min <= num_rel_current <= target_num_rel_max:
                         if verbose:
-                            print(f"[二次精准搜索] 达到目标！num_rel={num_rel_current:.6e} < 1e-5")
+                            print(f"[二次精准搜索] 达到目标范围！{target_num_rel_min:.1e} <= num_rel={num_rel_current:.6e} <= {target_num_rel_max:.1e}")
                         break
                     
                     # 在更小的范围内重新扫描，识别新的子区间
@@ -1184,7 +1315,7 @@ def auto_search_CJ_solutions(
                             })
                     
                     # 根据新的扫描结果识别子区间
-                    refinement_intervals = identify_refinement_intervals(scan_results_new, target_num_rel=1e-5)
+                    refinement_intervals = identify_refinement_intervals(scan_results_new, target_num_rel=target_num_rel_center)
                     
                     if not refinement_intervals:
                         if verbose:
@@ -1207,10 +1338,10 @@ def auto_search_CJ_solutions(
 if __name__ == "__main__":
     # ================== 用户控制的输入 ==================
     # 初始粒径
-    d_p0_input = 2.8e-6      # [m] 例如 2 微米
+    d_p0_input = 2.e-6      # [m] 例如 2 微米
     
     # 固相 Al 当量比（相对气相 O2）
-    phi_Al_input = 0.4       # 你可以改成 0.4, 0.2 等
+    phi_Al_input = 0.6       # 你可以改成 0.4, 0.2 等
     
     # 气相 H2 当量比（相对给定氧化剂）
     phi_H2_input = 0.6     # 这里约对应你之前的 φ_H2 ≈ 0.6
@@ -1251,8 +1382,8 @@ if __name__ == "__main__":
         d_p0=d_p0_input,
         T_ignition=T_ignition,  # 点火温度阈值
         # 固相内部初始组成：全是 Al
-        Y_Al0=1.0,
-        Y_Al2O30=0.0,
+        Y_Al0=0.085,
+        Y_Al2O30=0.915,
         rho_Al=rho_Al,
         rho_Al2O3=rho_Al2O3,
     )
@@ -1280,9 +1411,9 @@ if __name__ == "__main__":
     
     
     # ================== 自动搜索 ==================
-    u1_min = 1600
-    u1_max = 1900
-    x_end  = 10
+    u1_min = 1657.1
+    u1_max = 1657.6
+    x_end  = 0.05
     atol = 1e-9
     rtol = 1e-7
     max_step = 1e-4
@@ -1293,8 +1424,8 @@ if __name__ == "__main__":
         N_p1, m_p1, u_p1, T_p1,
         Y1_dict,
         u1_min, u1_max,
-        n_scan=31,          # 粗扫描点数
-        n_refine=11,        # 每个有希望区间内的加密点数
+        n_scan=51,          # 粗扫描点数
+        n_refine=21,        # 每个有希望区间内的加密点数
         x_end=x_end,
         atol=atol, rtol=rtol, max_step=max_step,
         verbose=True,
@@ -1316,11 +1447,28 @@ if __name__ == "__main__":
             # 计算解的详细信息
             aux_sonic = model._aux_from_state(y_sonic_root)
             num_abs = model.sonic_residual(y_sonic_root, relative=False)
-            q_plus, q_minus = model.compute_q_plus_minus(y_sonic_root)
+            
+            # 计算整个积分过程中的 q_plus_max 和 q_minus_max（全局最大值）
+            q_plus_max = 0.0
+            q_minus_max = 0.0
+            for i in range(sol_root.y.shape[1]):
+                q_plus, q_minus = model.compute_q_plus_minus(sol_root.y[:, i])
+                q_plus_max = max(q_plus_max, q_plus)
+                q_minus_max = max(q_minus_max, q_minus)
+            
+            # 使用全局最大值计算相对残差
             num_rel = model.sonic_residual(y_sonic_root, relative=True,
-                                          q_plus_max=q_plus, q_minus_max=q_minus)
+                                          q_plus_max=q_plus_max, q_minus_max=q_minus_max)
             print(f"        num_abs = {num_abs:.6e}, num_rel = {num_rel:.6e}")
             print(f"        Tc = {aux_sonic['T_c']:.2f} K, Tp = {aux_sonic['T_p']:.2f} K")
             print(f"        uc = {aux_sonic['u_c']:.2f} m/s, up = {aux_sonic['u_p']:.2f} m/s")
             print(f"        d_p = {aux_sonic['d_p']:.6e} m")
-            print(f"        ✓ 满足精度要求 (num_rel < 1e-5)")
+            # 检查是否在目标范围内
+            target_num_rel_min = 1e-5
+            target_num_rel_max = 3e-5
+            if target_num_rel_min <= num_rel <= target_num_rel_max:
+                print(f"        ✓ 满足精度要求 ({target_num_rel_min:.1e} <= num_rel <= {target_num_rel_max:.1e})")
+            elif num_rel < target_num_rel_min:
+                print(f"        ⚠ num_rel 过小 (num_rel < {target_num_rel_min:.1e})")
+            else:
+                print(f"        ✗ num_rel 超出目标范围 (num_rel > {target_num_rel_max:.1e})")

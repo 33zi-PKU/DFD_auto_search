@@ -1446,8 +1446,8 @@ if __name__ == "__main__":
         c_p_solid=888.89,
         q_surf=3.5e7,
         d_p0=d_p0_input,
-        Y_Al0=1.0,
-        Y_Al2O30=0.0,
+        Y_Al0=0.95,
+        Y_Al2O30=0.05,
         rho_Al=rho_Al,
         rho_Al2O3=rho_Al2O3,
         # Q_gas 不指定 -> 使用 q_H2_LHV * Y_H2(phi_H2) 自动生成

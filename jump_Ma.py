@@ -575,7 +575,8 @@ def integrate_with_shock_jump_to_sonic(
         q_plus_max = max(q_plus_max, q_plus)
         q_minus_max = max(q_minus_max, q_minus)
     
-    # 计算最终状态的相对残差
+    # 计算最终状态的绝对残差和相对残差（第二个声点：激波后再次接近 Ma=1 的位置）
+    num_absolute = model.sonic_residual(y_final, relative=False)
     num_residual = model.sonic_residual(y_final, relative=True,
                                        q_plus_max=q_plus_max, q_minus_max=q_minus_max)
     
@@ -583,9 +584,10 @@ def integrate_with_shock_jump_to_sonic(
     Ma_final = aux_final["Ma"]
     
     if verbose:
-        print(f"\n最终状态:")
+        print(f"\n最终状态（第二个声点）:")
         print(f"  x = {x_final:.6e} m")
         print(f"  Ma = {Ma_final:.6f} (Ma^2 = {Ma_final**2:.6f})")
+        print(f"  绝对残差 num = {num_absolute:.6e}")
         print(f"  相对残差 num_rel = {num_residual:.6e}")
         print("=" * 60)
     
@@ -726,20 +728,25 @@ def scan_shock_insertion_positions(
                 q_minus_max = max(q_minus_max, q_minus)
             
             # 激波后的积分
+            Ma_max_after_shock = 0.0  # 激波后的最大Ma数
             for i in range(sol_after_shock.y.shape[1]):
                 q_plus, q_minus = model.compute_q_plus_minus(sol_after_shock.y[:, i])
                 q_plus_max = max(q_plus_max, q_plus)
                 q_minus_max = max(q_minus_max, q_minus)
+                # 计算并记录最大Ma数
+                aux_i = model._aux_from_state(sol_after_shock.y[:, i])
+                Ma_max_after_shock = max(Ma_max_after_shock, aux_i["Ma"])
             
-            # 计算最终状态的相对残差
+            # 计算最终状态的绝对残差和相对残差（第二个声点：激波后再次接近 Ma=1 的位置）
+            num_absolute = model.sonic_residual(y_final, relative=False)
             num_residual = model.sonic_residual(y_final, relative=True,
                                                q_plus_max=q_plus_max, q_minus_max=q_minus_max)
             aux_final = model._aux_from_state(y_final)
             Ma_final = aux_final["Ma"]
             
             if verbose:
-                print(f"[scan] x_shock={x_shock:.6e}: num_rel={num_residual:.6e}, "
-                      f"Ma={Ma_final:.6f}, reached={reached}")
+                print(f"[scan] x_shock={x_shock:.6e}: num={num_absolute:.6e} (2nd sonic), "
+                      f"num_rel={num_residual:.6e}, Ma={Ma_final:.6f}, Ma_max_after_shock={Ma_max_after_shock:.6f}, reached={reached}")
             
             scan_results.append({
                 'x_shock': x_shock,
@@ -946,7 +953,8 @@ def refine_shock_insertion_position(
                 q_plus_max = max(q_plus_max, q_plus)
                 q_minus_max = max(q_minus_max, q_minus)
             
-            # 计算最终状态的相对残差
+            # 计算最终状态的绝对残差和相对残差（第二个声点：激波后再次接近 Ma=1 的位置）
+            num_absolute = model.sonic_residual(y_final, relative=False)
             num_residual = model.sonic_residual(y_final, relative=True,
                                                q_plus_max=q_plus_max, q_minus_max=q_minus_max)
             
@@ -960,8 +968,8 @@ def refine_shock_insertion_position(
             if verbose:
                 aux_final = model._aux_from_state(y_final)
                 Ma_final = aux_final["Ma"]
-                print(f"[refine] x_shock={x_shock:.6e}: num_rel={num_residual:.6e}, "
-                      f"Ma={Ma_final:.6f}, reached={reached}")
+                print(f"[refine] x_shock={x_shock:.6e}: num={num_absolute:.6e} (2nd sonic), "
+                      f"num_rel={num_residual:.6e}, Ma={Ma_final:.6f}, reached={reached}")
             
         except Exception as e:
             if verbose:
@@ -1346,13 +1354,467 @@ def jump_through_sonic_point(
         return sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info, sol_after
 
 
+def diagnose_shock_at_position(
+    model,
+    u1_CJ,
+    rho1, p1,
+    N_p1, m_p1, u_p1, T_p1,
+    Y1_dict,
+    x_shock_manual,  # 手动指定的激波插入位置
+    x_end=2.0,
+    target_Ma2_before=0.9999,
+    target_Ma_after=1.001,
+    target_Ma2_final=0.9999,
+    atol=1e-8, rtol=1e-6, max_step=1e-4,
+    verbose=True,
+):
+    """
+    诊断接口：在手动指定的位置插入激波，并输出详细的诊断信息。
+    
+    参数:
+        model: DFDModel 实例
+        u1_CJ: 正则稳态波速 [m/s]
+        rho1, p1: 波前气相密度和压力
+        N_p1, m_p1, u_p1, T_p1: 波前颗粒状态
+        Y1_dict: 波前气相组分质量分数字典
+        x_shock_manual: 手动指定的激波插入位置 [m]
+        x_end: 积分终点
+        target_Ma2_before: 跳跃前的目标 Ma^2（默认 0.9999）
+        target_Ma_after: 跳跃后的目标 Ma（默认 1.001）
+        target_Ma2_final: 激波后积分的目标 Ma^2（默认 0.9999）
+        atol, rtol, max_step: 积分器参数
+        verbose: 是否打印详细信息
+    
+    返回:
+        diagnostic_info: 包含所有诊断信息的字典
+    """
+    if verbose:
+        print("=" * 60)
+        print("激波位置诊断接口")
+        print("=" * 60)
+        print(f"输入波速 u1_CJ = {u1_CJ:.6f} m/s")
+        print(f"手动指定激波位置 x_shock = {x_shock_manual:.6e} m")
+    
+    # 步骤1：积分到声点
+    if verbose:
+        print("\n步骤1: 积分到声点附近...")
+    
+    u_p1_local = u1_CJ
+    y0 = make_post_shock_initial_state(
+        model, rho1, p1, u1_CJ,
+        N_p1, m_p1, u_p1_local, T_p1,
+        Y1_dict
+    )
+    
+    sol_before, x_sonic, y_sonic_before, reached, _, _ = integrate_to_sonic(
+        model, y0, x_start=0.0, x_end=x_end,
+        target_Ma2=target_Ma2_before,
+        atol=atol, rtol=rtol, max_step=max_step
+    )
+    
+    if not sol_before.success:
+        raise RuntimeError(f"积分失败: {sol_before.message}")
+    if not reached:
+        raise RuntimeError(
+            f"未能到达声点（Ma^2 = {target_Ma2_before:g}），"
+            f"积分到 x = {sol_before.t[-1]:.6e} m"
+        )
+    
+    aux_sonic = model._aux_from_state(y_sonic_before)
+    Ma_sonic = aux_sonic["Ma"]
+    
+    if verbose:
+        print(f"到达声点: x = {x_sonic:.6e} m, Ma = {Ma_sonic:.6f}")
+    
+    # 步骤2：在声点处执行跳跃
+    if verbose:
+        print("\n步骤2: 在声点处执行跳跃...")
+    
+    y_sonic_after, jump_info = jump_sonic_point(
+        model, y_sonic_before,
+        target_Ma_after=target_Ma_after,
+        verbose=verbose
+    )
+    
+    # 验证激波位置是否在有效范围内
+    if x_shock_manual < x_sonic:
+        raise ValueError(
+            f"激波位置 x_shock={x_shock_manual:.6e} m 必须在声点位置 x_sonic={x_sonic:.6e} m 之后"
+        )
+    
+    # 步骤3：从声点跳跃后积分到指定的激波位置
+    if verbose:
+        print(f"\n步骤3: 从声点跳跃后积分到激波位置 x = {x_shock_manual:.6e} m...")
+    
+    sol_before_shock = solve_ivp(
+        fun=model.rhs,
+        t_span=(x_sonic, x_shock_manual),
+        y0=y_sonic_after,
+        method="BDF",
+        atol=atol,
+        rtol=rtol,
+        max_step=max_step,
+    )
+    
+    if not sol_before_shock.success:
+        raise RuntimeError(f"积分到激波位置失败: {sol_before_shock.message}")
+    
+    y_shock_before = sol_before_shock.y[:, -1]
+    
+    # 验证激波前状态
+    aux_before = model._aux_from_state(y_shock_before)
+    Ma_before_shock = aux_before["Ma"]
+    
+    if Ma_before_shock <= 1.0:
+        raise ValueError(
+            f"激波前马赫数 Ma={Ma_before_shock:.6f} <= 1，不能形成正常激波"
+        )
+    
+    if verbose:
+        print(f"激波前状态: x = {x_shock_manual:.6e} m, Ma = {Ma_before_shock:.6f}")
+        print(f"  气相: rho = {aux_before['rho_c']:.4f} kg/m³, "
+              f"p = {aux_before['p']:.4e} Pa, "
+              f"u = {aux_before['u_c']:.4f} m/s, T = {aux_before['T_c']:.2f} K")
+        print(f"  颗粒: N_p = {aux_before['N_p']:.4e} 1/m³, "
+              f"m_p = {aux_before['m_p']:.4e} kg, "
+              f"u_p = {aux_before['u_p']:.4f} m/s, T_p = {aux_before['T_p']:.2f} K")
+        print(f"  粒径: d_p = {aux_before['d_p']:.6e} m ({aux_before['d_p']*1e6:.2f} μm)")
+        if model.i_O2 is not None:
+            print(f"  O2质量分数: Y_O2 = {aux_before['Y'][model.i_O2]:.6f}")
+    
+    # 步骤4：执行激波跳跃
+    if verbose:
+        print("\n步骤4: 在指定位置执行激波跳跃...")
+    
+    y_shock_after, shock_info = jump_shock_in_supersonic(
+        model, y_shock_before, verbose=verbose
+    )
+    
+    aux_after = model._aux_from_state(y_shock_after)
+    Ma_after_shock = aux_after["Ma"]
+    
+    if verbose:
+        print(f"激波后状态: Ma = {Ma_after_shock:.6f}")
+        print(f"  气相: rho = {aux_after['rho_c']:.4f} kg/m³, "
+              f"p = {aux_after['p']:.4e} Pa, "
+              f"u = {aux_after['u_c']:.4f} m/s, T = {aux_after['T_c']:.2f} K")
+        print(f"  颗粒: N_p = {aux_after['N_p']:.4e} 1/m³, "
+              f"m_p = {aux_after['m_p']:.4e} kg, "
+              f"u_p = {aux_after['u_p']:.4f} m/s, T_p = {aux_after['T_p']:.2f} K")
+        print(f"  粒径: d_p = {aux_after['d_p']:.6e} m ({aux_after['d_p']*1e6:.2f} μm)")
+        if model.i_O2 is not None:
+            print(f"  O2质量分数: Y_O2 = {aux_after['Y'][model.i_O2]:.6f}")
+    
+    # 步骤5：从激波后状态继续积分到 target_Ma2
+    if verbose:
+        print(f"\n步骤5: 从激波后状态积分到 Ma^2 = {target_Ma2_final:.6f}...")
+    
+    def ma2_reaches_target(x, y):
+        return model.mach2_minus_target(y, target_Ma2=target_Ma2_final)
+    ma2_reaches_target.terminal = True
+    ma2_reaches_target.direction = 0.0
+    
+    sol_after_shock = solve_ivp(
+        fun=model.rhs,
+        t_span=(x_shock_manual, x_end),
+        y0=y_shock_after,
+        method="BDF",
+        atol=atol,
+        rtol=rtol,
+        max_step=max_step,
+        events=ma2_reaches_target,
+    )
+    
+    if not sol_after_shock.success:
+        raise RuntimeError(f"激波后积分失败: {sol_after_shock.message}")
+    
+    # 检查是否到达 target_Ma2
+    if len(sol_after_shock.t_events[0]) > 0:
+        x_final = sol_after_shock.t_events[0][-1]
+        y_final = sol_after_shock.y_events[0][-1]
+        reached = True
+    else:
+        x_final = sol_after_shock.t[-1]
+        y_final = sol_after_shock.y[:, -1]
+        reached = False
+        aux_final = model._aux_from_state(y_final)
+        Ma_final = aux_final["Ma"]
+        if verbose:
+            print(f"警告: 未能到达 Ma^2 = {target_Ma2_final:.6f}，"
+                  f"积分到 x = {x_final:.6e} m, Ma = {Ma_final:.6f}")
+    
+    # 计算积分过程中的 q_plus_max 和 q_minus_max（用于相对残差）
+    q_plus_max = 0.0
+    q_minus_max = 0.0
+    
+    # 激波前的积分
+    for i in range(sol_before_shock.y.shape[1]):
+        q_plus, q_minus = model.compute_q_plus_minus(sol_before_shock.y[:, i])
+        q_plus_max = max(q_plus_max, q_plus)
+        q_minus_max = max(q_minus_max, q_minus)
+    
+    # 激波后的积分
+    for i in range(sol_after_shock.y.shape[1]):
+        q_plus, q_minus = model.compute_q_plus_minus(sol_after_shock.y[:, i])
+        q_plus_max = max(q_plus_max, q_plus)
+        q_minus_max = max(q_minus_max, q_minus)
+    
+    # 计算最终状态的绝对残差和相对残差（第二个声点：激波后再次接近 Ma=1 的位置）
+    num_absolute = model.sonic_residual(y_final, relative=False)
+    num_residual = model.sonic_residual(y_final, relative=True,
+                                       q_plus_max=q_plus_max, q_minus_max=q_minus_max)
+    
+    aux_final = model._aux_from_state(y_final)
+    Ma_final = aux_final["Ma"]
+    
+    if verbose:
+        print(f"\n最终状态（第二个声点）:")
+        print(f"  x = {x_final:.6e} m")
+        print(f"  Ma = {Ma_final:.6f} (Ma^2 = {Ma_final**2:.6f})")
+        print(f"  绝对残差 num = {num_absolute:.6e}")
+        print(f"  相对残差 num_rel = {num_residual:.6e}")
+        print(f"  气相: rho = {aux_final['rho_c']:.4f} kg/m³, "
+              f"p = {aux_final['p']:.4e} Pa, "
+              f"u = {aux_final['u_c']:.4f} m/s, T = {aux_final['T_c']:.2f} K")
+        print(f"  颗粒: N_p = {aux_final['N_p']:.4e} 1/m³, "
+              f"m_p = {aux_final['m_p']:.4e} kg, "
+              f"u_p = {aux_final['u_p']:.4f} m/s, T_p = {aux_final['T_p']:.2f} K")
+        print(f"  粒径: d_p = {aux_final['d_p']:.6e} m ({aux_final['d_p']*1e6:.2f} μm)")
+        if model.i_O2 is not None:
+            print(f"  O2质量分数: Y_O2 = {aux_final['Y'][model.i_O2]:.6f}")
+        print("=" * 60)
+    
+    # 构建诊断信息字典
+    diagnostic_info = {
+        'x_sonic': x_sonic,
+        'x_shock': x_shock_manual,
+        'x_final': x_final,
+        'reached_target': reached,
+        'sonic_before': {
+            'Ma': Ma_sonic,
+            'rho': aux_sonic['rho_c'],
+            'p': aux_sonic['p'],
+            'u': aux_sonic['u_c'],
+            'T': aux_sonic['T_c'],
+        },
+        'shock_before': {
+            'Ma': Ma_before_shock,
+            'rho': aux_before['rho_c'],
+            'p': aux_before['p'],
+            'u': aux_before['u_c'],
+            'T': aux_before['T_c'],
+            'd_p': aux_before['d_p'],
+            'Y_O2': aux_before['Y'][model.i_O2] if model.i_O2 is not None else None,
+        },
+        'shock_after': {
+            'Ma': Ma_after_shock,
+            'rho': aux_after['rho_c'],
+            'p': aux_after['p'],
+            'u': aux_after['u_c'],
+            'T': aux_after['T_c'],
+            'd_p': aux_after['d_p'],
+            'Y_O2': aux_after['Y'][model.i_O2] if model.i_O2 is not None else None,
+        },
+        'final': {
+            'Ma': Ma_final,
+            'rho': aux_final['rho_c'],
+            'p': aux_final['p'],
+            'u': aux_final['u_c'],
+            'T': aux_final['T_c'],
+            'd_p': aux_final['d_p'],
+            'Y_O2': aux_final['Y'][model.i_O2] if model.i_O2 is not None else None,
+        },
+        'num_residual': num_residual,
+        'shock_info': shock_info,
+        'jump_info': jump_info,
+        'solutions': {
+            'sol_before': sol_before,
+            'sol_before_shock': sol_before_shock,
+            'sol_after_shock': sol_after_shock,
+        },
+    }
+    
+    # 绘制 Ma 数图
+    if verbose:
+        print("\n正在绘制诊断模式的 Ma 数图...")
+    
+    # 从声点跳跃前的解中提取 Ma
+    Ma_before_sonic = []
+    x_before_sonic = sol_before.t
+    for i in range(len(x_before_sonic)):
+        aux = model._aux_from_state(sol_before.y[:, i])
+        Ma_before_sonic.append(aux["Ma"])
+    Ma_before_sonic = np.array(Ma_before_sonic)
+    
+    # 从激波前的解中提取 Ma
+    Ma_before_shock = []
+    x_before_shock = sol_before_shock.t
+    for i in range(len(x_before_shock)):
+        aux = model._aux_from_state(sol_before_shock.y[:, i])
+        Ma_before_shock.append(aux["Ma"])
+    Ma_before_shock = np.array(Ma_before_shock)
+    
+    # 从激波后的解中提取 Ma
+    Ma_after_shock = []
+    x_after_shock = sol_after_shock.t
+    for i in range(len(x_after_shock)):
+        aux = model._aux_from_state(sol_after_shock.y[:, i])
+        Ma_after_shock.append(aux["Ma"])
+    Ma_after_shock = np.array(Ma_after_shock)
+    
+    # 绘制图形
+    plt.figure(figsize=(12, 7))
+    plt.plot(x_before_sonic, Ma_before_sonic, 'b-', linewidth=2, label='Before sonic jump (Ma < 1)')
+    plt.plot(x_before_shock, Ma_before_shock, 'r-', linewidth=2, label='After sonic jump, before shock (Ma > 1)')
+    plt.plot(x_after_shock, Ma_after_shock, 'g-', linewidth=2, label='After shock jump (Ma < 1)')
+    
+    # 标记声速点
+    aux_sonic_before = model._aux_from_state(y_sonic_before)
+    Ma_sonic_before = aux_sonic_before["Ma"]
+    aux_sonic_after = model._aux_from_state(y_sonic_after)
+    Ma_sonic_after = aux_sonic_after["Ma"]
+    
+    plt.plot(x_sonic, Ma_sonic_before, 'go', markersize=10, 
+            label=f'Sonic point (before jump, Ma={Ma_sonic_before:.4f})')
+    plt.plot(x_sonic, Ma_sonic_after, 'mo', markersize=10, 
+            label=f'Sonic point (after jump, Ma={Ma_sonic_after:.4f})')
+    
+    # 标记激波位置（使用之前计算的标量值）
+    Ma_shock_before_scalar = aux_before["Ma"]  # 激波前的 Ma（标量）
+    Ma_shock_after_scalar = aux_after["Ma"]    # 激波后的 Ma（标量）
+    
+    plt.plot(x_shock_manual, Ma_shock_before_scalar, 'rs', markersize=10, 
+            label=f'Shock (before, Ma={Ma_shock_before_scalar:.4f})')
+    plt.plot(x_shock_manual, Ma_shock_after_scalar, 'gs', markersize=10, 
+            label=f'Shock (after, Ma={Ma_shock_after_scalar:.4f})')
+    
+    # 标记最终点
+    plt.plot(x_final, Ma_final, 'k*', markersize=15, 
+            label=f'Final (Ma={Ma_final:.4f}, num_rel={num_residual:.2e})')
+    
+    # 添加 Ma=1 参考线
+    plt.axhline(y=1.0, color='k', linestyle='--', linewidth=1, alpha=0.5, label='Ma = 1')
+    
+    plt.xlabel('position x [m]', fontsize=12)
+    plt.ylabel('Ma', fontsize=12)
+    plt.title(f'Diagnostic Mode: Shock at x = {x_shock_manual:.6e} m', fontsize=14)
+    plt.legend(loc='best', fontsize=9)
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    
+    # 保存图片（使用简化的文件名）
+    x_shock_str = f"{x_shock_manual:.6f}".replace('.', 'p')  # 例如 0.020000 -> 0p020000
+    filename = f'Ma_profile_diagnostic_x{x_shock_str}.png'
+    plt.savefig(filename, dpi=300, bbox_inches='tight')
+    if verbose:
+        print(f"诊断模式 Ma 数图已保存为 '{filename}'")
+    
+    # 显示图片
+    plt.show()
+    
+    # 绘制温度图
+    if verbose:
+        print("\n正在绘制诊断模式的温度图...")
+    
+    # 从声点跳跃前的解中提取温度
+    T_c_before_sonic = []
+    T_p_before_sonic = []
+    for i in range(len(x_before_sonic)):
+        aux = model._aux_from_state(sol_before.y[:, i])
+        T_c_before_sonic.append(aux["T_c"])
+        T_p_before_sonic.append(aux["T_p"])
+    T_c_before_sonic = np.array(T_c_before_sonic)
+    T_p_before_sonic = np.array(T_p_before_sonic)
+    
+    # 从激波前的解中提取温度
+    T_c_before_shock = []
+    T_p_before_shock = []
+    for i in range(len(x_before_shock)):
+        aux = model._aux_from_state(sol_before_shock.y[:, i])
+        T_c_before_shock.append(aux["T_c"])
+        T_p_before_shock.append(aux["T_p"])
+    T_c_before_shock = np.array(T_c_before_shock)
+    T_p_before_shock = np.array(T_p_before_shock)
+    
+    # 从激波后的解中提取温度
+    T_c_after_shock = []
+    T_p_after_shock = []
+    for i in range(len(x_after_shock)):
+        aux = model._aux_from_state(sol_after_shock.y[:, i])
+        T_c_after_shock.append(aux["T_c"])
+        T_p_after_shock.append(aux["T_p"])
+    T_c_after_shock = np.array(T_c_after_shock)
+    T_p_after_shock = np.array(T_p_after_shock)
+    
+    # 绘制温度图
+    plt.figure(figsize=(12, 7))
+    
+    # 气相温度
+    plt.plot(x_before_sonic, T_c_before_sonic, 'b-', linewidth=2, label='Gas T_c (before sonic jump)')
+    plt.plot(x_before_shock, T_c_before_shock, 'r-', linewidth=2, label='Gas T_c (after sonic jump, before shock)')
+    plt.plot(x_after_shock, T_c_after_shock, 'g-', linewidth=2, label='Gas T_c (after shock jump)')
+    
+    # 颗粒温度
+    plt.plot(x_before_sonic, T_p_before_sonic, 'b--', linewidth=2, label='Particle T_p (before sonic jump)')
+    plt.plot(x_before_shock, T_p_before_shock, 'r--', linewidth=2, label='Particle T_p (after sonic jump, before shock)')
+    plt.plot(x_after_shock, T_p_after_shock, 'g--', linewidth=2, label='Particle T_p (after shock jump)')
+    
+    # 标记声速点
+    aux_sonic_before = model._aux_from_state(y_sonic_before)
+    T_c_sonic_before = aux_sonic_before["T_c"]
+    T_p_sonic_before = aux_sonic_before["T_p"]
+    aux_sonic_after = model._aux_from_state(y_sonic_after)
+    T_c_sonic_after = aux_sonic_after["T_c"]
+    T_p_sonic_after = aux_sonic_after["T_p"]
+    
+    plt.plot(x_sonic, T_c_sonic_before, 'bo', markersize=8, label=f'Sonic point T_c (before jump)')
+    plt.plot(x_sonic, T_p_sonic_before, 'bs', markersize=8, label=f'Sonic point T_p (before jump)')
+    plt.plot(x_sonic, T_c_sonic_after, 'mo', markersize=8, label=f'Sonic point T_c (after jump)')
+    plt.plot(x_sonic, T_p_sonic_after, 'ms', markersize=8, label=f'Sonic point T_p (after jump)')
+    
+    # 标记激波位置
+    T_c_shock_before = aux_before["T_c"]
+    T_p_shock_before = aux_before["T_p"]
+    T_c_shock_after = aux_after["T_c"]
+    T_p_shock_after = aux_after["T_p"]
+    
+    plt.plot(x_shock_manual, T_c_shock_before, 'ro', markersize=8, label=f'Shock T_c (before)')
+    plt.plot(x_shock_manual, T_p_shock_before, 'rs', markersize=8, label=f'Shock T_p (before)')
+    plt.plot(x_shock_manual, T_c_shock_after, 'go', markersize=8, label=f'Shock T_c (after)')
+    plt.plot(x_shock_manual, T_p_shock_after, 'gs', markersize=8, label=f'Shock T_p (after)')
+    
+    # 标记最终点
+    T_c_final = aux_final["T_c"]
+    T_p_final = aux_final["T_p"]
+    plt.plot(x_final, T_c_final, 'k*', markersize=15, label=f'Final T_c')
+    plt.plot(x_final, T_p_final, 'k+', markersize=15, label=f'Final T_p')
+    
+    plt.xlabel('position x [m]', fontsize=12)
+    plt.ylabel('Temperature T [K]', fontsize=12)
+    plt.title(f'Diagnostic Mode: Temperature Profile (Shock at x = {x_shock_manual:.6e} m)', fontsize=14)
+    plt.legend(loc='best', fontsize=8, ncol=2)
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    
+    # 保存图片
+    filename_temp = f'Temperature_profile_diagnostic_x{x_shock_str}.png'
+    plt.savefig(filename_temp, dpi=300, bbox_inches='tight')
+    if verbose:
+        print(f"诊断模式温度图已保存为 '{filename_temp}'")
+    
+    # 显示图片
+    plt.show()
+    
+    return diagnostic_info
+
+
 # ----------------------------------------------------------------------
 # 示例用法
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
     # 示例：使用与 mainfunction.py 相同的参数
-    d_p0_input = 2.8e-6
-    phi_Al_input = 0.4
+    d_p0_input = 2.e-6
+    phi_Al_input = 0.6
     phi_H2_input = 0.6
     X_O2_ox_input = 0.21
     p1 = 1.0e5
@@ -1384,8 +1846,8 @@ if __name__ == "__main__":
         q_surf=3.5e7,
         d_p0=d_p0_input,
         T_ignition=T_ignition,  # 点火温度阈值
-        Y_Al0=1.0,
-        Y_Al2O30=0.0,
+        Y_Al0=0.085,
+        Y_Al2O30=0.915,
         rho_Al=rho_Al,
         rho_Al2O3=rho_Al2O3,
     )
@@ -1405,7 +1867,7 @@ if __name__ == "__main__":
     # 假设你已经从 shooting 方法得到了一个波速（这里用示例值）
     # 实际使用时，应该从 mainfunction.py 或 solution_auto_search.py 获得
     print("\n以下为solution_auto_search.py获得的波速")
-    u1_CJ_example = 1700.157464658808  # 示例值，请替换为实际值
+    u1_CJ_example = 1657.246600000000  # 示例值，请替换为实际值
     
     # 执行跳跃计算（包含激波跳跃功能）
     try:
@@ -1416,9 +1878,9 @@ if __name__ == "__main__":
             rho1, p1,
             N_p1, m_p1, u_p1, T_p1,
             Y1_dict,
-            x_end=2.0,
+            x_end=3.0,
             target_Ma2_before=0.9999,
-            target_Ma_after=1.0005,
+            target_Ma_after=1.001,
             Ma_threshold=1.,
             atol=1e-9, rtol=1e-7, max_step=1e-4,
             verbose=True,
@@ -1428,7 +1890,7 @@ if __name__ == "__main__":
             x_shock_max=None,  # 自动确定搜索范围
             n_scan_shock=60,  # 粗扫描点数
             n_refine_shock=11,  # 加密点数
-            target_Ma2_final=0.9999,  # 激波后积分到 Ma^2 = 0.9999
+            target_Ma2_final=0.999,  # 激波后积分到 Ma^2 = 0.9999
         )
         
         # 解包结果
@@ -1525,8 +1987,200 @@ if __name__ == "__main__":
         # 显示图片
         plt.show()
         
+        # 绘制氧气质量分数图
+        print("\n正在绘制氧气质量分数图...")
+        
+        # 获取 O2 的索引
+        i_O2 = model.i_O2
+        
+        # 从声点跳跃前的解中提取 Y_O2
+        Y_O2_before_sonic = []
+        for i in range(len(x_before_sonic)):
+            aux = model._aux_from_state(sol_before.y[:, i])
+            Y_O2_before_sonic.append(aux["Y"][i_O2])
+        Y_O2_before_sonic = np.array(Y_O2_before_sonic)
+        
+        # 从激波前的解中提取 Y_O2（如果有）
+        Y_O2_before_shock = []
+        if len(x_before_shock) > 0:
+            for i in range(len(x_before_shock)):
+                aux = model._aux_from_state(sol_before_shock.y[:, i])
+                Y_O2_before_shock.append(aux["Y"][i_O2])
+            Y_O2_before_shock = np.array(Y_O2_before_shock)
+        
+        # 从激波后的解中提取 Y_O2
+        Y_O2_after_shock = []
+        for i in range(len(x_after_shock)):
+            aux = model._aux_from_state(sol_after_shock.y[:, i])
+            Y_O2_after_shock.append(aux["Y"][i_O2])
+        Y_O2_after_shock = np.array(Y_O2_after_shock)
+        
+        # 绘制氧气质量分数图
+        plt.figure(figsize=(12, 7))
+        plt.plot(x_before_sonic, Y_O2_before_sonic, 'b-', linewidth=2, label='Before sonic jump')
+        
+        if len(x_before_shock) > 0:
+            plt.plot(x_before_shock, Y_O2_before_shock, 'r-', linewidth=2, label='After sonic jump, before shock')
+        
+        plt.plot(x_after_shock, Y_O2_after_shock, 'g-', linewidth=2, label='After shock jump')
+        
+        # 标记声速点和激波位置
+        aux_sonic_before = model._aux_from_state(y_sonic_before)
+        Y_O2_sonic_before = aux_sonic_before["Y"][i_O2]
+        aux_sonic_after = model._aux_from_state(y_sonic_after)
+        Y_O2_sonic_after = aux_sonic_after["Y"][i_O2]
+        
+        plt.plot(x_sonic, Y_O2_sonic_before, 'go', markersize=10, 
+                label=f'Sonic point (before jump)')
+        plt.plot(x_sonic, Y_O2_sonic_after, 'mo', markersize=10, 
+                label=f'Sonic point (after jump)')
+        
+        aux_shock_before = model._aux_from_state(y_shock_before)
+        Y_O2_shock_before = aux_shock_before["Y"][i_O2]
+        aux_shock_after = model._aux_from_state(y_shock_after)
+        Y_O2_shock_after = aux_shock_after["Y"][i_O2]
+        
+        plt.plot(x_shock_actual, Y_O2_shock_before, 'rs', markersize=10, 
+                label=f'Shock (before)')
+        plt.plot(x_shock_actual, Y_O2_shock_after, 'gs', markersize=10, 
+                label=f'Shock (after)')
+        
+        # 标记最终点
+        aux_final = model._aux_from_state(y_final)
+        Y_O2_final = aux_final["Y"][i_O2]
+        plt.plot(x_final, Y_O2_final, 'k*', markersize=15, 
+                label=f'Final')
+        
+        plt.xlabel('position x [m]', fontsize=12)
+        plt.ylabel('O2 mass fraction Y_O2', fontsize=12)
+        plt.legend(loc='best', fontsize=9)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        
+        # 保存图片
+        plt.savefig('Y_O2_profile.png', dpi=300, bbox_inches='tight')
+        print("氧气质量分数图已保存为 'Y_O2_profile.png'")
+        
+        # 显示图片
+        plt.show()
+        
+        # 绘制粒径图
+        print("\n正在绘制粒径图...")
+        
+        # 从声点跳跃前的解中提取 d_p
+        d_p_before_sonic = []
+        for i in range(len(x_before_sonic)):
+            aux = model._aux_from_state(sol_before.y[:, i])
+            d_p_before_sonic.append(aux["d_p"])
+        d_p_before_sonic = np.array(d_p_before_sonic)
+        
+        # 从激波前的解中提取 d_p（如果有）
+        d_p_before_shock = []
+        if len(x_before_shock) > 0:
+            for i in range(len(x_before_shock)):
+                aux = model._aux_from_state(sol_before_shock.y[:, i])
+                d_p_before_shock.append(aux["d_p"])
+            d_p_before_shock = np.array(d_p_before_shock)
+        
+        # 从激波后的解中提取 d_p
+        d_p_after_shock = []
+        for i in range(len(x_after_shock)):
+            aux = model._aux_from_state(sol_after_shock.y[:, i])
+            d_p_after_shock.append(aux["d_p"])
+        d_p_after_shock = np.array(d_p_after_shock)
+        
+        # 绘制粒径图
+        plt.figure(figsize=(12, 7))
+        plt.plot(x_before_sonic, d_p_before_sonic * 1e6, 'b-', linewidth=2, label='Before sonic jump')
+        
+        if len(x_before_shock) > 0:
+            plt.plot(x_before_shock, d_p_before_shock * 1e6, 'r-', linewidth=2, label='After sonic jump, before shock')
+        
+        plt.plot(x_after_shock, d_p_after_shock * 1e6, 'g-', linewidth=2, label='After shock jump')
+        
+        # 标记声速点和激波位置
+        aux_sonic_before = model._aux_from_state(y_sonic_before)
+        d_p_sonic_before = aux_sonic_before["d_p"]
+        aux_sonic_after = model._aux_from_state(y_sonic_after)
+        d_p_sonic_after = aux_sonic_after["d_p"]
+        
+        plt.plot(x_sonic, d_p_sonic_before * 1e6, 'go', markersize=10, 
+                label=f'Sonic point (before jump)')
+        plt.plot(x_sonic, d_p_sonic_after * 1e6, 'mo', markersize=10, 
+                label=f'Sonic point (after jump)')
+        
+        aux_shock_before = model._aux_from_state(y_shock_before)
+        d_p_shock_before = aux_shock_before["d_p"]
+        aux_shock_after = model._aux_from_state(y_shock_after)
+        d_p_shock_after = aux_shock_after["d_p"]
+        
+        plt.plot(x_shock_actual, d_p_shock_before * 1e6, 'rs', markersize=10, 
+                label=f'Shock (before)')
+        plt.plot(x_shock_actual, d_p_shock_after * 1e6, 'gs', markersize=10, 
+                label=f'Shock (after)')
+        
+        # 标记最终点
+        aux_final = model._aux_from_state(y_final)
+        d_p_final = aux_final["d_p"]
+        plt.plot(x_final, d_p_final * 1e6, 'k*', markersize=15, 
+                label=f'Final')
+        
+        plt.xlabel('position x [m]', fontsize=12)
+        plt.ylabel('Particle diameter d_p [μm]', fontsize=12)
+        plt.legend(loc='best', fontsize=9)
+        plt.grid(True, alpha=0.3)
+        plt.tight_layout()
+        
+        # 保存图片
+        plt.savefig('d_p_profile.png', dpi=300, bbox_inches='tight')
+        print("粒径图已保存为 'd_p_profile.png'")
+        
+        # 显示图片
+        plt.show()
+        
+        # ========== 诊断接口示例：手动指定激波位置 ==========
+        print("\n" + "=" * 60)
+        print("诊断接口示例：手动指定激波位置")
+        print("=" * 60)
+        
+        # 可以手动指定不同的激波位置进行诊断
+        x_shock_test = 0.003  # 使用自动搜索得到的位置，或者手动指定其他位置
+        # x_shock_test = 0.02  # 例如：手动指定 0.02 m
+        
+        try:
+            diagnostic_info = diagnose_shock_at_position(
+                model,
+                u1_CJ_example,
+                rho1, p1,
+                N_p1, m_p1, u_p1, T_p1,
+                Y1_dict,
+                x_shock_manual=x_shock_test,
+                x_end=4.0,
+                target_Ma2_before=0.9999,
+                target_Ma_after=1.0005,
+                target_Ma2_final=0.9999,
+                atol=1e-9, rtol=1e-7, max_step=1e-4,
+                verbose=True,
+            )
+            
+            print("\n诊断信息摘要:")
+            print(f"  声点位置: x = {diagnostic_info['x_sonic']:.6e} m")
+            print(f"  激波位置: x = {diagnostic_info['x_shock']:.6e} m")
+            print(f"  最终位置: x = {diagnostic_info['x_final']:.6e} m")
+            print(f"  是否到达目标: {diagnostic_info['reached_target']}")
+            print(f"  相对残差: num_rel = {diagnostic_info['num_residual']:.6e}")
+            print(f"\n激波前后对比:")
+            print(f"  Ma: {diagnostic_info['shock_before']['Ma']:.6f} -> {diagnostic_info['shock_after']['Ma']:.6f}")
+            print(f"  p: {diagnostic_info['shock_before']['p']:.4e} -> {diagnostic_info['shock_after']['p']:.4e} Pa")
+            print(f"  T: {diagnostic_info['shock_before']['T']:.2f} -> {diagnostic_info['shock_after']['T']:.2f} K")
+            print(f"  d_p: {diagnostic_info['shock_before']['d_p']*1e6:.2f} -> {diagnostic_info['shock_after']['d_p']*1e6:.2f} μm")
+            
+        except Exception as e:
+            print(f"\n诊断接口调用失败: {e}")
+            import traceback
+            traceback.print_exc()
+        
     except Exception as e:
         print(f"\n计算失败: {e}")
         import traceback
         traceback.print_exc()
-
