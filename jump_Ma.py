@@ -12,7 +12,6 @@
 
 import numpy as np
 from scipy.integrate import solve_ivp
-import cantera as ct
 import matplotlib.pyplot as plt
 from mainfunction import (
     DFDModel, make_post_shock_initial_state, integrate_to_sonic,
@@ -32,7 +31,8 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
     4. 颗粒数密度通量守恒：N_p * u_p = const
     5. 颗粒质量通量连续：N_p * m_p * u_p = const（在无限小跳跃中，质量源项M的影响可忽略）
     6. 颗粒动量通量连续：N_p * m_p * u_p^2 = const（在无限小跳跃中，拖曳力D的影响可忽略）
-    7. 颗粒能量通量连续：N_p * m_p * u_p * (c_p_solid * T_p + 0.5 * u_p^2) = const（在无限小跳跃中，传热H的影响可忽略）
+    7. 颗粒能量通量连续：N_p * m_p * u_p * (h_p + 0.5 * u_p^2) = const（在无限小跳跃中，传热H的影响可忽略）
+        其中 h_p = c_eff * T_p，c_eff 由 Y_Al 和 Y_Al2O3 的质量分数加权计算
     8. 固相内部组分不变：Y_Al, Y_Al2O3 不变
     
     参数:
@@ -52,7 +52,7 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
     N_p_before = y_before[3]
     m_p_before = y_before[4]
     u_p_before = y_before[5]
-    T_p_before = y_before[6]
+    h_p_before = y_before[6]  # 注意：现在是 h_p = c_eff * T_p，不是 T_p
     ns = model.ns
     F_before = y_before[7:7 + ns]
     Y_Al = y_before[7 + ns]
@@ -64,6 +64,8 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
     R_g = aux_before["R_g"]
     gamma = aux_before["gamma"]
     T_c_before = aux_before["T_c"]
+    T_p_before = aux_before["T_p"]  # 从 h_p 反算得到的 T_p
+    c_solid_eff_before = aux_before["c_solid_eff"]  # 混合比热
     
     # 气相守恒量
     mass_flux = rho_c_before * u_c_before  # 质量通量 [kg/(m^2·s)]
@@ -73,10 +75,10 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
     N_p_flux = N_p_before * u_p_before  # 颗粒数密度通量 [1/(m^2·s)]
     particle_mass_flux = N_p_before * m_p_before * u_p_before  # 颗粒质量通量 [kg/(m^2·s)]
     particle_momentum_flux = N_p_before * m_p_before * u_p_before**2  # 颗粒动量通量 [Pa]
-    c_p_solid = model.c_p_solid
+    # 使用混合比热计算颗粒能量通量：h_p = c_eff * T_p
     particle_energy_flux = N_p_before * m_p_before * u_p_before * (
-        c_p_solid * T_p_before + 0.5 * u_p_before**2
-    )  # 颗粒能量通量 [W/m^2]
+        h_p_before + 0.5 * u_p_before**2
+    )  # 颗粒能量通量 [W/m^2]，其中 h_p_before = c_eff * T_p_before
     
     if verbose:
         print(f"\n===== 声点跳跃 =====")
@@ -146,7 +148,8 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
     # m_p_after = particle_mass_flux / (N_p_after * u_p_after)
     # 
     # 从颗粒能量通量守恒：
-    # T_p_after = (particle_energy_flux / (N_p_after * m_p_after * u_p_after) - 0.5 * u_p_after^2) / c_p_solid
+    # h_p_after = (particle_energy_flux / (N_p_after * m_p_after * u_p_after) - 0.5 * u_p_after^2)
+    # 注意：h_p_after = c_eff * T_p_after，其中 c_eff 由 Y_Al 和 Y_Al2O3 决定
     
     if particle_mass_flux > 1e-30 and N_p_flux > 1e-30:
         # 从通量守恒条件计算颗粒状态
@@ -154,19 +157,28 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
         N_p_after = N_p_flux / (u_p_after + 1e-30)
         m_p_after = particle_mass_flux / (N_p_after * u_p_after + 1e-30)
         
-        # 计算颗粒能量通量中的内能部分
+        # 计算颗粒能量通量中的内能部分（h_p = c_eff * T_p）
         kinetic_energy_flux = 0.5 * particle_mass_flux * u_p_after**2
-        internal_energy_flux = particle_energy_flux - kinetic_energy_flux
-        T_p_after = internal_energy_flux / (particle_mass_flux * c_p_solid + 1e-30)
+        h_p_after = (particle_energy_flux / (N_p_after * m_p_after * u_p_after + 1e-30) 
+                     - 0.5 * u_p_after**2)
+        
+        # 从 h_p_after 反算 T_p_after（需要知道 c_eff）
+        # 由于 Y_Al 和 Y_Al2O3 在跳跃中不变，c_eff 也不变
+        c_solid_eff_after = c_solid_eff_before
+        if c_solid_eff_after > 1e-30:
+            T_p_after = h_p_after / c_solid_eff_after
+        else:
+            T_p_after = T_p_before
         
         # 确保物理合理性
-        if N_p_after <= 0 or m_p_after <= 0 or T_p_after <= 0:
+        if N_p_after <= 0 or m_p_after <= 0 or T_p_after <= 0 or h_p_after <= 0:
             if verbose:
                 print(f"警告：从通量守恒计算的颗粒状态不合理，使用连续假设")
             # 回退到连续假设
             u_p_after = u_p_before
             N_p_after = N_p_before
             m_p_after = m_p_before
+            h_p_after = h_p_before
             T_p_after = T_p_before
     else:
         # 如果没有颗粒或颗粒通量太小，保持连续
@@ -175,6 +187,7 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
         u_p_after = u_p_before
         N_p_after = N_p_before
         m_p_after = m_p_before
+        h_p_after = h_p_before
         T_p_after = T_p_before
     
     # 验证守恒律
@@ -187,8 +200,9 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
     N_p_flux_after = N_p_after * u_p_after
     particle_mass_flux_after = N_p_after * m_p_after * u_p_after
     particle_momentum_flux_after = N_p_after * m_p_after * u_p_after**2
+    # 使用 h_p_after = c_eff * T_p_after 计算能量通量
     particle_energy_flux_after = N_p_after * m_p_after * u_p_after * (
-        c_p_solid * T_p_after + 0.5 * u_p_after**2
+        h_p_after + 0.5 * u_p_after**2
     )
     
     N_p_flux_error = abs(N_p_flux_after - N_p_flux) / (abs(N_p_flux) + 1e-30)
@@ -223,7 +237,7 @@ def jump_sonic_point(model, y_before, target_Ma_after=1.001, verbose=True):
     y_after[3] = N_p_after  # 从通量守恒计算
     y_after[4] = m_p_after  # 从通量守恒计算
     y_after[5] = u_p_after  # 从通量守恒计算
-    y_after[6] = T_p_after  # 从通量守恒计算
+    y_after[6] = h_p_after  # 从通量守恒计算（h_p = c_eff * T_p）
     y_after[7:7 + ns] = F_before  # 组分质量通量不变
     y_after[7 + ns] = Y_Al  # 固相Al质量分数不变
     y_after[7 + ns + 1] = Y_Al2O3  # 固相Al2O3质量分数不变
@@ -338,7 +352,7 @@ def jump_shock_in_supersonic(model, y_before, verbose=True):
     N_p_before = y_before[3]
     m_p_before = y_before[4]
     u_p_before = y_before[5]
-    T_p_before = y_before[6]
+    h_p_before = y_before[6]  # 注意：现在是 h_p = c_eff * T_p，不是 T_p
     ns = model.ns
     F_before = y_before[7:7 + ns]
     Y_Al = y_before[7 + ns]
@@ -352,6 +366,7 @@ def jump_shock_in_supersonic(model, y_before, verbose=True):
     R_g = aux_before["R_g"]
     T_c_before = aux_before["T_c"]
     Y_before = aux_before["Y"]
+    T_p_before = aux_before["T_p"]  # 从 h_p 反算得到的 T_p
     
     if Ma_before <= 1.0:
         raise ValueError(
@@ -379,10 +394,11 @@ def jump_shock_in_supersonic(model, y_before, verbose=True):
     T_c_after = p_after / (rho_c_after * R_g)
     
     # 颗粒状态：在激波中假设冻结（颗粒不通过激波）
+    # 由于 Y_Al 和 Y_Al2O3 不变，h_p = c_eff * T_p 也不变
     N_p_after = N_p_before
     m_p_after = m_p_before
     u_p_after = u_p_before
-    T_p_after = T_p_before
+    h_p_after = h_p_before  # h_p 保持不变（因为颗粒状态冻结）
     
     # 组分质量通量：F = rho_c * u_c * Y，激波后需要重新计算
     # 由于组分在激波中冻结，Y 不变，所以 F_after = rho_c_after * u_c_after * Y
@@ -414,7 +430,7 @@ def jump_shock_in_supersonic(model, y_before, verbose=True):
     y_after[3] = N_p_after
     y_after[4] = m_p_after
     y_after[5] = u_p_after
-    y_after[6] = T_p_after
+    y_after[6] = h_p_after  # h_p = c_eff * T_p（颗粒状态冻结，h_p 不变）
     y_after[7:7 + ns] = F_after
     y_after[7 + ns] = Y_Al_after
     y_after[7 + ns + 1] = Y_Al2O3_after
@@ -592,7 +608,7 @@ def integrate_with_shock_jump_to_sonic(
         print("=" * 60)
     
     return (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
-            shock_info, sol_after_shock, x_final, y_final, num_residual)
+            shock_info, sol_after_shock, x_final, y_final, num_residual, reached)
 
 
 def scan_shock_insertion_positions(
@@ -628,6 +644,12 @@ def scan_shock_insertion_positions(
     scan_results = []
     
     for k, x_shock in enumerate(x_shock_samples):
+        # 跳过头部和尾部（第一个和最后一个位置）
+        if k == 0 or k == n_scan - 1:
+            if verbose:
+                print(f"[scan] x_shock={x_shock:.6e} m ({k+1}/{n_scan}): 跳过（头部/尾部位置）")
+            continue
+        
         try:
             if verbose:
                 print(f"[scan] x_shock={x_shock:.6e} m ({k+1}/{n_scan})...")
@@ -783,12 +805,12 @@ def identify_optimal_shock_intervals(scan_results):
     promising_intervals = []
     n = len(scan_results)
     
-    # 提取有效数据
+    # 提取有效数据（只考虑 reached=True 的结果）
     x_shock_list = [r['x_shock'] for r in scan_results]
-    num_residual_list = [r['num_residual'] if np.isfinite(r['num_residual']) else np.nan 
+    num_residual_list = [r['num_residual'] if (np.isfinite(r['num_residual']) and r.get('reached', False)) else np.nan 
                         for r in scan_results]
     
-    # 寻找 num_residual 的局部最小值
+    # 寻找 num_residual 的局部最小值（只考虑 reached=True 的结果）
     for i in range(1, n - 1):
         if not (np.isfinite(num_residual_list[i-1]) and np.isfinite(num_residual_list[i]) and 
                 np.isfinite(num_residual_list[i+1])):
@@ -869,6 +891,7 @@ def refine_shock_insertion_position(
     x_shock_refine = np.linspace(x_shock_left, x_shock_right, n_refine)
     num_residual_list = []
     x_shock_valid = []
+    reached_list = []
     results_list = []
     
     for x_shock in x_shock_refine:
@@ -960,9 +983,10 @@ def refine_shock_insertion_position(
             
             num_residual_list.append(num_residual)
             x_shock_valid.append(x_shock)
+            reached_list.append(reached)
             results_list.append((
                 sol_before_shock, x_shock, y_shock_before, y_shock_after,
-                shock_info, sol_after_shock, x_final, y_final, num_residual
+                shock_info, sol_after_shock, x_final, y_final, num_residual, reached
             ))
             
             if verbose:
@@ -981,8 +1005,18 @@ def refine_shock_insertion_position(
             print(f"[refine] 区间内没有有效点")
         return None, None, None
     
-    # 寻找最小残差点
-    best_idx = np.argmin([abs(r) for r in num_residual_list])
+    # 只考虑 reached=True 的结果
+    reached_valid = [r for i, r in enumerate(reached_list) if r]
+    if len(reached_valid) == 0:
+        if verbose:
+            print(f"[refine] 区间内没有 reached=True 的有效点")
+        return None, None, None
+    
+    # 在 reached=True 的结果中寻找最小残差点
+    valid_indices = [i for i, r in enumerate(reached_list) if r]
+    valid_residuals = [num_residual_list[i] for i in valid_indices]
+    best_idx_in_valid = np.argmin([abs(r) for r in valid_residuals])
+    best_idx = valid_indices[best_idx_in_valid]
     x_shock_best = x_shock_valid[best_idx]
     num_residual_best = num_residual_list[best_idx]
     result_best = results_list[best_idx]
@@ -1046,9 +1080,11 @@ def auto_search_optimal_shock_position(
     if not promising_intervals:
         if verbose:
             print("未找到有希望的区间，使用扫描结果中的最佳值")
-        # 找到扫描结果中的最佳值
-        valid_results = [r for r in scan_results if np.isfinite(r['num_residual'])]
+        # 找到扫描结果中的最佳值（只考虑 reached=True 的结果）
+        valid_results = [r for r in scan_results if np.isfinite(r['num_residual']) and r.get('reached', False)]
         if not valid_results:
+            if verbose:
+                print("未找到 reached=True 的有效结果")
             return None, None, None
         
         best_result = min(valid_results, key=lambda r: abs(r['num_residual']))
@@ -1066,6 +1102,7 @@ def auto_search_optimal_shock_position(
             atol=atol, rtol=rtol, max_step=max_step,
             verbose=False
         )
+        # result_best 现在包含 reached 信息（最后一个元素）
         
         return x_shock_best, num_residual_best, result_best
     
@@ -1171,7 +1208,7 @@ def jump_through_sonic_point(
         sol_after: 跳跃后的积分解（如果 insert_shock_in_supersonic=False）
         或者：
         (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
-         shock_info, sol_after_shock, x_final, y_final, num_residual)
+         shock_info, sol_after_shock, x_final, y_final, num_residual, reached)
         如果 insert_shock_in_supersonic=True
     """
     if verbose:
@@ -1270,20 +1307,25 @@ def jump_through_sonic_point(
                     # 如果用户指定了 x_shock_max，确保不超过 Ma 回到 1 的位置
                     x_shock_max = min(x_shock_max, x_ma_returns_to_one)
             else:
-                # 如果没有检测到 Ma 回到 1，使用积分终点或用户指定的范围
+                # 如果没有检测到 Ma 回到 1，跳过激波插入步骤
                 x_ma_returns_to_one = sol_no_shock.t[-1]
                 aux_end = model._aux_from_state(sol_no_shock.y[:, -1])
                 Ma_end = aux_end["Ma"]
                 
                 if verbose:
                     print(f"  警告: 在积分区间内 Ma 未回到 1，积分到 x = {x_ma_returns_to_one:.6e} m, Ma = {Ma_end:.6f}")
-                    print(f"  将使用积分终点或用户指定的范围作为搜索上限")
+                    print(f"  跳过激波插入步骤，直接返回不插入激波的积分结果")
                 
-                if x_shock_min is None:
-                    x_shock_min = x_sonic
-                if x_shock_max is None:
-                    x_shock_max = x_ma_returns_to_one
+                # 返回不插入激波的结果（使用 sol_after 格式）
+                if verbose:
+                    print("\n" + "=" * 60)
+                    print("计算完成（未插入激波，因为 Ma 未回到 1）")
+                    print("=" * 60)
+                
+                # 返回格式与 insert_shock_in_supersonic=False 时相同
+                return sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info, sol_no_shock
             
+            # 只有在检测到 Ma 回到 1 时才执行激波搜索
             if verbose:
                 print(f"\n步骤3b: 在区间 [{x_shock_min:.6e}, {x_shock_max:.6e}] 内自动搜索最优激波插入位置...")
             
@@ -1300,7 +1342,7 @@ def jump_through_sonic_point(
                 raise RuntimeError("自动搜索未找到有效的激波插入位置")
             
             (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
-             shock_info, sol_after_shock, x_final, y_final, num_residual) = result_best
+             shock_info, sol_after_shock, x_final, y_final, num_residual, reached) = result_best
             
             if verbose:
                 print("\n" + "=" * 60)
@@ -1317,7 +1359,7 @@ def jump_through_sonic_point(
                 shock_insert_x = x_sonic  # 在声点跳跃后立即插入激波
             
             (sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
-             shock_info, sol_after_shock, x_final, y_final, num_residual) = \
+             shock_info, sol_after_shock, x_final, y_final, num_residual, reached) = \
                 integrate_with_shock_jump_to_sonic(
                     model, y_sonic_after, x_shock=x_sonic, x_end=x_end,
                     target_Ma2=target_Ma2_final,
@@ -1333,7 +1375,7 @@ def jump_through_sonic_point(
         
         return (sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info,
                 sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
-                shock_info, sol_after_shock, x_final, y_final, num_residual)
+                shock_info, sol_after_shock, x_final, y_final, num_residual, reached)
     else:
         # 原来的逻辑：只继续积分，监控 Ma
         if verbose:
@@ -1829,6 +1871,12 @@ if __name__ == "__main__":
     # 设置为 None 表示不启用点火温度阈值
     T_ignition = None  # 例如：T_ignition = 1000.0  # 1000 K 点火温度
     
+    # Al 和 Al2O3 的比热 [J/(kg·K)]
+    # 注意：Al 的比热约为 888.89 J/(kg·K)，Al2O3 的比热约为 770-880 J/(kg·K)
+    # 可以根据实际需要调整这些值
+    c_Al = 888.89  # Al 的比热
+    c_Al2O3 = 770.0  # Al2O3 的比热（可根据实际值调整）
+    
     model = DFDModel(
         mech="h2o2.yaml",
         gamma=1.29,
@@ -1842,12 +1890,13 @@ if __name__ == "__main__":
         mu0=1.8e-5,
         Tc0=300.0,
         omega_mu=0.7,
-        c_p_solid=888.89,
+        c_p_solid=c_Al,  # Al 的比热
+        c_Al2O3=c_Al2O3,  # Al2O3 的比热
         q_surf=3.5e7,
         d_p0=d_p0_input,
         T_ignition=T_ignition,  # 点火温度阈值
-        Y_Al0=0.085,
-        Y_Al2O30=0.915,
+        Y_Al0=0.085794,
+        Y_Al2O30=0.914206,
         rho_Al=rho_Al,
         rho_Al2O3=rho_Al2O3,
     )
@@ -1867,7 +1916,7 @@ if __name__ == "__main__":
     # 假设你已经从 shooting 方法得到了一个波速（这里用示例值）
     # 实际使用时，应该从 mainfunction.py 或 solution_auto_search.py 获得
     print("\n以下为solution_auto_search.py获得的波速")
-    u1_CJ_example = 1657.246600000000  # 示例值，请替换为实际值
+    u1_CJ_example = 1657.666725761773  # 示例值，请替换为实际值
     
     # 执行跳跃计算（包含激波跳跃功能）
     try:
@@ -1896,7 +1945,7 @@ if __name__ == "__main__":
         # 解包结果
         (sol_before, x_sonic, y_sonic_before, y_sonic_after, jump_info,
          sol_before_shock, x_shock_actual, y_shock_before, y_shock_after,
-         shock_info, sol_after_shock, x_final, y_final, num_residual) = result
+         shock_info, sol_after_shock, x_final, y_final, num_residual, reached) = result
         
         print("\n成功完成声速点跳跃和激波跳跃计算！")
         print(f"\n最终结果:")

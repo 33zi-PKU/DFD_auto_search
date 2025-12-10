@@ -65,12 +65,12 @@ def compute_post_shock_gas_state(model, rho1, p1, u1, T1=None, Y1_dict=None,
         return rho2, p2, u2
 
     # 温度范围限制
-    T_min = 100.0  # 最小温度 [K]
+    T_min = 100.0   # 最小温度 [K]
     T_max = 5000.0  # 最大温度 [K]
-    
+
     for iter_count in range(max_iter):
         T2 = p2 / (rho2 * R_g)
-        
+
         # 确保温度在合理范围内
         if T2 < T_min or T2 > T_max:
             import warnings
@@ -82,7 +82,7 @@ def compute_post_shock_gas_state(model, rho1, p1, u1, T1=None, Y1_dict=None,
             # 根据限制后的温度重新计算密度（保持压强不变）
             rho2 = p2 / (R_g * T2)
             u2 = (rho1 * u1) / rho2
-        
+
         gamma_new = gamma  # 固定
 
         gamma_rel_change = 0.0
@@ -97,10 +97,10 @@ def compute_post_shock_gas_state(model, rho1, p1, u1, T1=None, Y1_dict=None,
         p2_rel_change = abs(p2_new - p2) / (p2 + 1e-30)
         rho2_rel_change = abs(rho2_new - rho2) / (rho2 + 1e-30)
         T2_new = p2_new / (rho2_new * R_g)
-        
+
         # 确保新温度在合理范围内
         T2_new = max(T_min, min(T2_new, T_max))
-        
+
         T2_rel_change = abs(T2_new - T2) / (T2 + 1e-30)
 
         p2 = p2_new
@@ -108,7 +108,8 @@ def compute_post_shock_gas_state(model, rho1, p1, u1, T1=None, Y1_dict=None,
         u2 = u2_new
         gamma_prev = gamma_new
 
-        max_rel_change = max(gamma_rel_change, p2_rel_change, rho2_rel_change, T2_rel_change)
+        max_rel_change = max(gamma_rel_change, p2_rel_change,
+                             rho2_rel_change, T2_rel_change)
         if max_rel_change < tol:
             break
 
@@ -135,7 +136,7 @@ def make_initial_state(model, rho_c0, p0, u_c0,
       3:  N_p
       4:  m_p
       5:  u_p
-      6:  T_p
+      6:  h_p = c_eff * T_p   （固体“焓变量”，c_eff 由 Y_Al / Y_Al2O3 后算）
       7..7+ns-1: F_i = rho_c * u_c * Y_i
       7+ns:   Y_Al
       7+ns+1: Y_Al2O3
@@ -159,6 +160,21 @@ def make_initial_state(model, rho_c0, p0, u_c0,
     Y_Al0 = getattr(model, "Y_Al0", 1.0)
     Y_Al2O30 = getattr(model, "Y_Al2O30", 0.0)
 
+    # 初始固相内部质量分数归一化，用于混合比热
+    Y_sum0 = Y_Al0 + Y_Al2O30
+    if Y_sum0 > 1e-12:
+        Y_Al0_n = Y_Al0 / Y_sum0
+        Y_Al2O30_n = Y_Al2O30 / Y_sum0
+    else:
+        Y_Al0_n = 1.0
+        Y_Al2O30_n = 0.0
+
+    # 初始混合比热 c_eff0(Y_Al, Y_Al2O3)
+    c_eff0 = Y_Al0_n * model.c_Al + Y_Al2O30_n * model.c_Al2O3
+
+    # 初始固体焓变量：h_p0 = c_eff0 * T_p0
+    h_p0 = c_eff0 * T_p0
+
     # 比原来多了两个进度变量 λ_i, λ_r
     y0 = np.empty(7 + ns + 2 + 2)
     y0[0] = rho_c0
@@ -167,7 +183,7 @@ def make_initial_state(model, rho_c0, p0, u_c0,
     y0[3] = N_p0
     y0[4] = m_p0
     y0[5] = u_p0
-    y0[6] = T_p0
+    y0[6] = h_p0
     y0[7:7 + ns] = F0
     y0[7 + ns] = Y_Al0
     y0[7 + ns + 1] = Y_Al2O30
@@ -222,10 +238,10 @@ def make_post_shock_initial_state(
         R_univ = ct.gas_constant
         R_g = R_univ / MW_mix
         T2 = p2 / (rho2 * R_g)
-        
+
         # 确保温度在合理范围内
         T2 = max(100.0, min(T2, 5000.0))
-        
+
         a1 = np.sqrt(model.gamma if hasattr(model, 'gamma') and model.gamma else 1.4 * R_g * T1)
         M1 = u1 / a1
         print(f"  激波诊断: M1={M1:.3f}, T1={T1:.1f}K -> T2={T2:.1f}K, "
@@ -292,7 +308,8 @@ class DFDModel:
         mu0=1.8e-5,
         Tc0=300.0,
         omega_mu=0.7,
-        c_p_solid=888.89,
+        c_p_solid=888.89,  # 视作 Al 的 cp 默认值
+        c_Al2O3=None,      # 若为 None，则默认与 c_p_solid 相同
         q_surf=3e7,       # [J/kg_gas_condensed_to_solid]
         d_p0=None,
         T_ignition=None,
@@ -361,7 +378,11 @@ class DFDModel:
         self.mu0 = mu0
         self.Tc0 = Tc0
         self.omega_mu = omega_mu
+        # 旧的 c_p_solid 保留，但真正用的是 c_Al / c_Al2O3
         self.c_p_solid = c_p_solid
+        self.c_Al = c_p_solid
+        self.c_Al2O3 = c_Al2O3 if (c_Al2O3 is not None) else c_p_solid
+
         self.q = q_surf
         self.d_p0 = d_p0
         self.T_ignition = T_ignition
@@ -550,7 +571,7 @@ class DFDModel:
         N_p = y[3]
         m_p = y[4]
         u_p = y[5]
-        T_p = y[6]
+        h_p = y[6]      # 固体“焓变量” h_p = c_eff * T_p
         F = y[7:7 + ns]
         Y_Al = y[7 + ns]
         Y_Al2O3 = y[7 + ns + 1]
@@ -592,10 +613,28 @@ class DFDModel:
         else:
             d_p = 0.0
 
+        # ---- 固相比热：由当前固相组成后算 c_eff(Y_Al, Y_Al2O3) ----
+        Y_solid_sum = Y_Al + Y_Al2O3
+        if Y_solid_sum > 1e-12:
+            Y_Al_n = Y_Al / Y_solid_sum
+            Y_Al2O3_n = Y_Al2O3 / Y_solid_sum
+        else:
+            Y_Al_n = 1.0
+            Y_Al2O3_n = 0.0
+
+        c_solid_eff = Y_Al_n * self.c_Al + Y_Al2O3_n * self.c_Al2O3
+
+        # 从 h_p = c_eff * T_p 反算颗粒温度 T_p
+        if c_solid_eff > 0.0:
+            T_p = h_p / (c_solid_eff + 1e-30)
+        else:
+            T_p = 300.0  # 防御性默认值
+            c_solid_eff = self.c_Al
+
         mu = self.mu0 * (T_c / self.Tc0) ** self.omega_mu
         Pr = 4.0 * gamma / (9.0 * gamma - 5.0)
         lambda_c = mu * C_p_c / (Pr + 1e-30)
-        h_sens = C_p_c * T_c
+        h_sens = C_p_c * T_c   # = γ/(γ-1) * p/ρ_c
 
         delta_u = u_c - u_p
         abs_du = abs(delta_u) + 1e-30
@@ -722,6 +761,8 @@ class DFDModel:
             dlam_i_dt=dlam_i_dt,
             dlam_r_dt=dlam_r_dt,
             q_gas=q_gas,
+            h_p=h_p,
+            c_solid_eff=c_solid_eff,
         )
         return aux
 
@@ -753,6 +794,7 @@ class DFDModel:
         R_g = aux["R_g"]
         dlam_i_dt = aux["dlam_i_dt"]
         dlam_r_dt = aux["dlam_r_dt"]
+        h_p = aux["h_p"]
 
         # du_c/dx 分子
         gamma_over_gamma_minus_one = C_p_c / (R_g + 1e-30)
@@ -783,7 +825,7 @@ class DFDModel:
             du_p_dx = 0.0
             d_N_p_dx = 0.0
             d_m_p_dx = 0.0
-            d_T_p_dx = 0.0
+            d_h_p_dx = 0.0
             dY_Al_dx = 0.0
             dY_Al2O3_dx = 0.0
         else:
@@ -791,17 +833,20 @@ class DFDModel:
             d_N_p_dx = -N_p * du_p_dx / (u_p + 1e-30)
             d_m_p_dx = M / (N_p * u_p + 1e-30)
 
-            c_s = self.c_p_solid
-            num_Tp = (
+            # 固相能量方程：以 h_p = c_eff T_p 为自变量
+            # 对应公式：
+            # d(cT_p)/dx = [0.5 u_c^2 M - u_p u_c M + 0.5 u_p^2 M
+            #              + D u_c + H - (cT_p) M + γ/(γ-1) p/ρ M] / (N_p m_p u_p)
+            num_hp = (
                 0.5 * u_c**2 * M
                 - u_p * u_c * M
                 + 0.5 * u_p**2 * M
                 + D * u_c
                 + H
-                - c_s * T_p * M
+                - h_p * M
                 + h_sens * M
             )
-            d_T_p_dx = num_Tp / (c_s * N_p * m_p * u_p + 1e-30)
+            d_h_p_dx = num_hp / (N_p * m_p * u_p + 1e-30)
 
             i_O2 = self.i_O2
             MW_O2 = W[i_O2]
@@ -825,7 +870,7 @@ class DFDModel:
         dydx[3] = d_N_p_dx
         dydx[4] = d_m_p_dx
         dydx[5] = du_p_dx
-        dydx[6] = d_T_p_dx
+        dydx[6] = d_h_p_dx
 
         ns = self.ns
         dydx[7:7 + ns] = dF_dx
@@ -941,7 +986,7 @@ def diagnose_shock_calculation(model, rho1, p1, u1, T1, Y1_dict):
     rho2, p2, u2 = compute_post_shock_gas_state(model, rho1, p1, u1,
                                                 T1=T1, Y1_dict=Y1_dict)
     T2 = p2 / (rho2 * R_g)
-    
+
     # 确保温度在合理范围内，避免 Cantera 报错
     T2 = max(100.0, min(T2, 5000.0))
 
@@ -1443,7 +1488,9 @@ if __name__ == "__main__":
         mu0=1.8e-5,
         Tc0=300.0,
         omega_mu=0.7,
-        c_p_solid=888.89,
+        c_p_solid=888.89,   # 视为 Al 的 cp
+        # 你可以按需要指定 Al2O3 的 cp，例如 880 J/kg/K：
+        # c_Al2O3=880.0,
         q_surf=3.5e7,
         d_p0=d_p0_input,
         Y_Al0=0.95,
@@ -1510,7 +1557,7 @@ if __name__ == "__main__":
         N_p = sol_CJ.y[3]
         m_p = sol_CJ.y[4]
         u_p = sol_CJ.y[5]
-        T_p = sol_CJ.y[6]
+        h_p = sol_CJ.y[6]                   # 状态里存的是 h_p = c_eff*T_p
 
         gas = model.gas
         ns = model.ns
@@ -1519,6 +1566,22 @@ if __name__ == "__main__":
 
         Y_Al_profile = sol_CJ.y[7 + ns]
         Y_Al2O3_profile = sol_CJ.y[7 + ns + 1]
+
+        # 由固相组成后算混合比热并得到颗粒温度剖面
+        Y_solid_sum = Y_Al_profile + Y_Al2O3_profile
+        Y_Al_n_profile = np.empty_like(Y_Al_profile)
+        Y_Al2O3_n_profile = np.empty_like(Y_Al2O3_profile)
+        mask = Y_solid_sum > 1e-12
+        Y_Al_n_profile[mask] = Y_Al_profile[mask] / Y_solid_sum[mask]
+        Y_Al2O3_n_profile[mask] = Y_Al2O3_profile[mask] / Y_solid_sum[mask]
+        Y_Al_n_profile[~mask] = 1.0
+        Y_Al2O3_n_profile[~mask] = 0.0
+
+        c_solid_eff_profile = (
+            Y_Al_n_profile * model.c_Al +
+            Y_Al2O3_n_profile * model.c_Al2O3
+        )
+        T_p = h_p / (c_solid_eff_profile + 1e-30)
 
         W = gas.molecular_weights[:, None]
         inv_MW_mix = np.sum(Y_profiles / W, axis=0)

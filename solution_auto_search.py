@@ -1364,6 +1364,12 @@ if __name__ == "__main__":
     # 设置为 None 表示不启用点火温度阈值
     T_ignition = None  # 例如：T_ignition = 1000.0  # 1000 K 点火温度
     
+    # Al 和 Al2O3 的比热 [J/(kg·K)]
+    # 注意：Al 的比热约为 888.89 J/(kg·K)，Al2O3 的比热约为 770-880 J/(kg·K)
+    # 可以根据实际需要调整这些值
+    c_Al = 888.89  # Al 的比热
+    c_Al2O3 = 770.0  # Al2O3 的比热（可根据实际值调整）
+    
     model = mf.DFDModel(
         mech="h2o2.yaml",
         gamma=1.29,  # 生效
@@ -1377,7 +1383,8 @@ if __name__ == "__main__":
         mu0=1.8e-5,
         Tc0=300.0,
         omega_mu=0.7,
-        c_p_solid=888.89,
+        c_p_solid=c_Al,  # Al 的比热
+        c_Al2O3=c_Al2O3,  # Al2O3 的比热
         q_surf=3.5e7,
         d_p0=d_p0_input,
         T_ignition=T_ignition,  # 点火温度阈值
