@@ -794,7 +794,11 @@ def scan_shock_insertion_positions(
 
 def identify_optimal_shock_intervals(scan_results):
     """
-    识别有希望的激波插入位置区间（残差局部最小值附近）。
+    识别有希望的激波插入位置区间（残差局部最小值附近或 reached 状态变化）。
+    
+    策略：
+    1. 寻找 num_residual 的局部最小值（只考虑 reached=True 的结果）
+    2. 寻找从 reached=False 到 reached=True 的过渡点（重要：很可能包含最优解）
     
     参数:
         scan_results: scan_shock_insertion_positions 的返回结果
@@ -805,12 +809,13 @@ def identify_optimal_shock_intervals(scan_results):
     promising_intervals = []
     n = len(scan_results)
     
-    # 提取有效数据（只考虑 reached=True 的结果）
+    # 提取有效数据
     x_shock_list = [r['x_shock'] for r in scan_results]
     num_residual_list = [r['num_residual'] if (np.isfinite(r['num_residual']) and r.get('reached', False)) else np.nan 
                         for r in scan_results]
+    reached_list = [r.get('reached', False) for r in scan_results]
     
-    # 寻找 num_residual 的局部最小值（只考虑 reached=True 的结果）
+    # 策略1: 寻找 num_residual 的局部最小值（只考虑 reached=True 的结果）
     for i in range(1, n - 1):
         if not (np.isfinite(num_residual_list[i-1]) and np.isfinite(num_residual_list[i]) and 
                 np.isfinite(num_residual_list[i+1])):
@@ -834,6 +839,20 @@ def identify_optimal_shock_intervals(scan_results):
             promising_intervals.append((x_shock_left, x_shock_right, 
                                       f"局部最小值在 x_shock={x_shock_list[i]:.6e} "
                                       f"(num={num_residual_list[i]:.6e})"))
+    
+    # 策略2: 寻找从 reached=False 到 reached=True 的过渡点（重要：很可能包含最优解）
+    window_size = 2  # 扩展窗口大小
+    for i in range(n - 1):
+        if not reached_list[i] and reached_list[i + 1]:
+            # 从无解到有解的过渡：这个过渡区间很可能包含最优解，需要加密搜索
+            # 左边界：向左扩展 window_size 个点（如果存在）
+            # 右边界：向右扩展 window_size 个点（如果存在）
+            left_idx = max(0, i - window_size)
+            right_idx = min(n - 1, i + 1 + window_size)
+            x_shock_left = x_shock_list[left_idx]
+            x_shock_right = x_shock_list[right_idx]
+            promising_intervals.append((x_shock_left, x_shock_right, 
+                                      f"无解到有解过渡在 x_shock={x_shock_list[i]:.6e}-{x_shock_list[i+1]:.6e}（很可能包含最优解）"))
     
     # 去重和合并重叠区间
     if promising_intervals:
@@ -1221,6 +1240,8 @@ def jump_through_sonic_point(
     if verbose:
         print("\n步骤1: 积分到声点附近...")
     
+    # 设置当前波速为 u_CJ_for_wall（用于壁面项计算）
+    model.u_CJ_for_wall = u1_CJ
     u_p1_local = u1_CJ  # 激波系下颗粒速度等于气相速度
     y0 = make_post_shock_initial_state(
         model, rho1, p1, u1_CJ,
@@ -1441,6 +1462,8 @@ def diagnose_shock_at_position(
     if verbose:
         print("\n步骤1: 积分到声点附近...")
     
+    # 设置当前波速为 u_CJ_for_wall（用于壁面项计算）
+    model.u_CJ_for_wall = u1_CJ
     u_p1_local = u1_CJ
     y0 = make_post_shock_initial_state(
         model, rho1, p1, u1_CJ,
@@ -1877,9 +1900,21 @@ if __name__ == "__main__":
     c_Al = 888.89  # Al 的比热
     c_Al2O3 = 770.0  # Al2O3 的比热（可根据实际值调整）
     
+    # ================== 管壁损失参数（可选） ==================
+    # lambda_w: 壁面摩擦/换热系数 [1/m]，0 则关闭（默认）
+    # T0_wall: 壁面参考温度 [K]
+    # u_CJ_for_wall: 壁面项使用的波速 [m/s]，如果为 None，则使用局部速度
+    lambda_w = 0.0        # 默认关闭管壁损失
+    T0_wall = 300.0       # 壁面参考温度
+    u_CJ_for_wall = None  # 壁面项使用的波速（需在射击得到后设置）
+    
     model = DFDModel(
         mech="h2o2.yaml",
         gamma=1.29,
+        # ====== 壁面摩擦 / 热损失参数 ======
+        lambda_w=lambda_w,
+        T0_wall=T0_wall,
+        u_CJ_for_wall=u_CJ_for_wall,
         rho_p=rho_Al,
         MW_p=27.0,
         nu_O2=3,

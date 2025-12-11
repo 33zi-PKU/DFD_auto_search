@@ -35,6 +35,8 @@ def scan_with_residual_tracking(
     
     for k, u1 in enumerate(u1_samples):
         try:
+            # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+            model.u_CJ_for_wall = u1
             u_p1_local = u1
             y0 = mf.make_post_shock_initial_state(
                 model, rho1, p1, u1,
@@ -135,7 +137,8 @@ def identify_promising_intervals(scan_results, window_size=2):
     
     策略：
     1. 寻找 num_rel 的局部最小值（先下降后上升）
-    2. 寻找从 reached=True 到 reached=False 的过渡点
+    2. 寻找从 reached=False 到 reached=True 的过渡点（重要：很可能包含正则解）
+    3. 寻找从 reached=True 到 reached=False 的过渡点
     
     参数:
         scan_results: scan_with_residual_tracking 的返回结果
@@ -182,28 +185,31 @@ def identify_promising_intervals(scan_results, window_size=2):
             promising_intervals.append((u1_left, u1_right, 
                                       f"局部最小值在 u1={u1_list[i]:.1f} (num_rel={num_rel_list[i]:.6e})"))
     
-    # 策略2: 寻找从 reached=True 到 reached=False 的过渡点
+    # 策略2: 寻找从 reached=False 到 reached=True 的过渡点（重要：很可能包含正则解）
+    for i in range(n - 1):
+        if not reached_list[i] and reached_list[i + 1]:
+            # 从无解到有解的过渡：这个过渡区间很可能包含正则解，需要加密搜索
+            # 左边界：向左扩展 window_size 个点（如果存在）
+            # 右边界：向右扩展 window_size 个点（如果存在）
+            left_idx = max(0, i - window_size)
+            right_idx = min(n - 1, i + 1 + window_size)
+            u1_left = u1_list[left_idx]
+            u1_right = u1_list[right_idx]
+            promising_intervals.append((u1_left, u1_right, 
+                                      f"无解到有解过渡在 u1={u1_list[i]:.1f}-{u1_list[i+1]:.1f}（很可能包含正则解）"))
+    
+    # 策略3: 寻找从 reached=True 到 reached=False 的过渡点
     for i in range(n - 1):
         if reached_list[i] and not reached_list[i + 1]:
-            # 从有解到无解的过渡（更可能包含根）
-            # 左边界：向左扩展1个点（如果存在）
-            # 右边界：只到第一个 reached=False 的点，不再扩展
-            left_idx = max(0, i - 1)
-            right_idx = i + 1  # 只到第一个 reached=False 的点
+            # 从有解到无解的过渡（也可能包含根）
+            # 左边界：向左扩展 window_size 个点（如果存在）
+            # 右边界：向右扩展 window_size 个点（如果存在）
+            left_idx = max(0, i - window_size)
+            right_idx = min(n - 1, i + 1 + window_size)
             u1_left = u1_list[left_idx]
             u1_right = u1_list[right_idx]
             promising_intervals.append((u1_left, u1_right, 
                                       f"有解到无解过渡在 u1={u1_list[i]:.1f}-{u1_list[i+1]:.1f}"))
-        elif not reached_list[i] and reached_list[i + 1]:
-            # 从无解到有解的过渡
-            # 左边界：只到第一个 reached=False 的点
-            # 右边界：向右扩展1个点（如果存在）
-            left_idx = i  # 只到第一个 reached=False 的点
-            right_idx = min(n - 1, i + 2)
-            u1_left = u1_list[left_idx]
-            u1_right = u1_list[right_idx]
-            promising_intervals.append((u1_left, u1_right, 
-                                      f"无解到有解过渡在 u1={u1_list[i]:.1f}-{u1_list[i+1]:.1f}"))
     
     # 去重和合并重叠区间
     if promising_intervals:
@@ -344,6 +350,8 @@ def refine_in_interval(
             print(f"[refine] 在子区间 [{u1_left_local:.6f}, {u1_right_local:.6f}] 内做 brentq")
         
         def residual_local(u1_val):
+            # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+            model.u_CJ_for_wall = u1_val
             u_p1_local = u1_val
             y0 = mf.make_post_shock_initial_state(
                 model, rho1, p1, u1_val,
@@ -376,6 +384,7 @@ def refine_in_interval(
             continue
         
         # 用精修后的 u1_root 再积分一遍，保存完整解
+        model.u_CJ_for_wall = u1_root
         u_p1_root = u1_root
         y0_root = mf.make_post_shock_initial_state(
             model, rho1, p1, u1_root,
@@ -430,6 +439,7 @@ def refine_in_interval(
                 u1_min = u1_valid[i]
                 
                 # 用局部最小值作为候选解
+                model.u_CJ_for_wall = u1_min
                 u_p1_min = u1_min
                 y0_min = mf.make_post_shock_initial_state(
                     model, rho1, p1, u1_min,
@@ -610,6 +620,8 @@ def refine_in_subinterval(
     
     for u1 in u1_refine:
         try:
+            # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+            model.u_CJ_for_wall = u1
             u_p1_local = u1
             y0 = mf.make_post_shock_initial_state(
                 model, rho1, p1, u1,
@@ -738,6 +750,8 @@ def refine_in_subinterval(
                 print(f"[子区间加密搜索] 在 [{u1_left_local:.6f}, {u1_right_local:.6f}] 内做 brentq")
             
             def residual_local(u1_val):
+                # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+                model.u_CJ_for_wall = u1_val
                 u_p1_local = u1_val
                 y0 = mf.make_post_shock_initial_state(
                     model, rho1, p1, u1_val,
@@ -770,6 +784,7 @@ def refine_in_subinterval(
                     print(f"[子区间加密搜索] brentq 失败: {e}，使用扫描得到的最佳值")
     
     # 用最佳 u1 再积分一遍，保存完整解
+    model.u_CJ_for_wall = best_u1
     u_p1_best = best_u1
     y0_best = mf.make_post_shock_initial_state(
         model, rho1, p1, best_u1,
@@ -897,6 +912,8 @@ def iterative_refine_until_converged(
         scan_results = []
         for u1 in u1_scan:
             try:
+                # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+                model.u_CJ_for_wall = u1
                 u_p1_local = u1
                 y0 = mf.make_post_shock_initial_state(
                     model, rho1, p1, u1,
@@ -1074,6 +1091,7 @@ def auto_search_CJ_solutions(
             print(f"最佳解: u1 = {u1_best:.6f} m/s, num_rel = {num_rel_best:.6e}")
             
             # 重新积分以获取完整解
+            model.u_CJ_for_wall = u1_best
             u_p1_local = u1_best
             y0 = mf.make_post_shock_initial_state(
                 model, rho1, p1, u1_best,
@@ -1280,6 +1298,8 @@ def auto_search_CJ_solutions(
                     
                     for u1 in u1_scan_new:
                         try:
+                            # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+                            model.u_CJ_for_wall = u1
                             u_p1_local = u1
                             y0 = mf.make_post_shock_initial_state(
                                 model, rho1, p1, u1,
@@ -1370,9 +1390,21 @@ if __name__ == "__main__":
     c_Al = 888.89  # Al 的比热
     c_Al2O3 = 770.0  # Al2O3 的比热（可根据实际值调整）
     
+    # ================== 管壁损失参数（可选） ==================
+    # lambda_w: 壁面摩擦/换热系数 [1/m]，0 则关闭（默认）
+    # T0_wall: 壁面参考温度 [K]
+    # u_CJ_for_wall: 壁面项使用的波速 [m/s]，如果为 None，则使用局部速度
+    lambda_w = 0.0        # 默认关闭管壁损失
+    T0_wall = 300.0       # 壁面参考温度
+    u_CJ_for_wall = None  # 壁面项使用的波速（需在射击得到后设置）
+    
     model = mf.DFDModel(
         mech="h2o2.yaml",
         gamma=1.29,  # 生效
+        # ====== 壁面摩擦 / 热损失参数 ======
+        lambda_w=lambda_w,
+        T0_wall=T0_wall,
+        u_CJ_for_wall=u_CJ_for_wall,
         rho_p=rho_Al,        # 参考密度取 Al
         MW_p=27.0,
         nu_O2=3,

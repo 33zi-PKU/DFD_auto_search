@@ -264,6 +264,10 @@ class DFDModel:
         self,
         mech="h2o2.yaml",
         gamma=1.3,  # 固定比热比
+        # ====== 壁面摩擦 / 热损失参数 ======
+        lambda_w=0.0,        # [1/m] 壁面摩擦/换热系数，0 则关闭
+        T0_wall=300.0,       # [K] 壁面参考温度
+        u_CJ_for_wall=None,  # [m/s] 壁面项使用的波速（需在射击得到后设置）
         # ====== 气相 H2/air 两步反应进度模型参数（基准） ======
         Q_gas=None,       # [J/kg_gas] 若为 None，则由氢气热值和当量比自动计算
         q_H2_LHV=1.2e8,   # [J/kg_H2] 氢气低热值，用来生成 Q_gas(φ)
@@ -327,6 +331,9 @@ class DFDModel:
         if gamma is None:
             gamma = 1.3
         self.gamma = gamma
+        self.lambda_w = lambda_w
+        self.T0_wall = T0_wall
+        self.u_CJ_for_wall = u_CJ_for_wall
 
         # 两步进度模型参数（基准）
         # 气相总放热 Q_gas：若用户未显式给出，则在
@@ -691,6 +698,13 @@ class DFDModel:
         dlam_i_dt = (1.0 - lam_i) / tau_i
         dlam_r_dt = lam_i * (1.0 - lam_r) / tau_r
 
+        # 壁面摩擦与热损失
+        u_CJ_eff = self.u_CJ_for_wall if (self.u_CJ_for_wall is not None) else u_c
+        delta_u_wall = u_CJ_eff - u_c
+        tau_w = self.lambda_w * rho_c * delta_u_wall * abs(delta_u_wall)
+        gamma_over_gamma_minus_one = C_p_c / (R_g + 1e-30)
+        q_w = self.lambda_w * rho_c * abs(delta_u_wall) * gamma_over_gamma_minus_one * R_g * (T_c - self.T0_wall)
+
         # 气相放热：q_gas > 0 表示放热
         q_gas = rho_c * self.Q_gas * dlam_r_dt  # [W/m^3]
 
@@ -749,8 +763,10 @@ class DFDModel:
             M=M,
             D=D,
             H=H,
+            tau_w=tau_w,
             Fdot_species=Fdot_species,
             h_term=h_term,
+            q_w=q_w,
             Ma=Ma,
             d_p=d_p,
             rho_p_eff=rho_p_eff,
@@ -792,9 +808,13 @@ class DFDModel:
         gamma = aux["gamma"]
         C_p_c = aux["C_p_c"]
         R_g = aux["R_g"]
+        tau_w = aux["tau_w"]
+        q_w = aux["q_w"]
         dlam_i_dt = aux["dlam_i_dt"]
         dlam_r_dt = aux["dlam_r_dt"]
         h_p = aux["h_p"]
+        tau_w = aux["tau_w"]
+        q_w = aux["q_w"]
 
         # du_c/dx 分子
         gamma_over_gamma_minus_one = C_p_c / (R_g + 1e-30)
@@ -805,6 +825,9 @@ class DFDModel:
             - gamma_over_gamma_minus_one * u_c * D
             - h_term           # 注意 h_term = -q_gas，这里是 +q_gas
             - h_sens * M
+            - gamma_over_gamma_minus_one * u_c * tau_w
+            + tau_w * ((self.u_CJ_for_wall if self.u_CJ_for_wall is not None else 0.0) - u_c)
+            - q_w
         )
 
         one_minus_Ma2 = 1.0 - Ma**2
@@ -818,8 +841,8 @@ class DFDModel:
 
         # 气相质量守恒
         d_rho_c_dx = -(M + rho_c * du_c_dx) / (u_c + 1e-30)
-        # 动量
-        d_p_dx = D - rho_c * u_c * du_c_dx
+        # 动量（含壁面切向力）
+        d_p_dx = D - rho_c * u_c * du_c_dx + tau_w
 
         if N_p == 0.0 or m_p == 0.0 or u_p == 0.0:
             du_p_dx = 0.0
@@ -892,6 +915,8 @@ class DFDModel:
         h_sens = aux["h_sens"]
         C_p_c = aux["C_p_c"]
         R_g = aux["R_g"]
+        tau_w = aux["tau_w"]
+        q_w = aux["q_w"]
 
         gamma_over_gamma_minus_one = C_p_c / (R_g + 1e-30)
 
@@ -900,6 +925,9 @@ class DFDModel:
         D_term = D * (u_p - u_c)
         if D_term > 0:
             q_plus += D_term
+        wall_term = tau_w * ((self.u_CJ_for_wall if self.u_CJ_for_wall is not None else 0.0) - u_c)
+        if wall_term > 0:
+            q_plus += wall_term
 
         # 负项：H, γ/(γ-1)u_c D, h_term, h_sens*M，以及 D(u_p - u_c)<0 的部分
         q_minus = (
@@ -907,9 +935,13 @@ class DFDModel:
             + abs(gamma_over_gamma_minus_one * u_c * D)
             + abs(h_term)         # 这里 |h_term| = q_gas
             + abs(h_sens * M)
+            + abs(gamma_over_gamma_minus_one * u_c * tau_w)
+            + abs(q_w)
         )
         if D_term < 0:
             q_minus += abs(D_term)
+        if wall_term < 0:
+            q_minus += abs(wall_term)
 
         return q_plus, q_minus
 
@@ -924,6 +956,8 @@ class DFDModel:
         h_sens = aux["h_sens"]
         C_p_c = aux["C_p_c"]
         R_g = aux["R_g"]
+        tau_w = aux["tau_w"]
+        q_w = aux["q_w"]
 
         gamma_over_gamma_minus_one = C_p_c / (R_g + 1e-30)
         num = (
@@ -933,6 +967,9 @@ class DFDModel:
             - gamma_over_gamma_minus_one * u_c * D
             - h_term       # = + q_gas
             - h_sens * M
+            - gamma_over_gamma_minus_one * u_c * tau_w
+            + tau_w * ((self.u_CJ_for_wall if self.u_CJ_for_wall is not None else 0.0) - u_c)
+            - q_w
         )
 
         if relative:
@@ -1213,6 +1250,8 @@ def shoot_for_CJ_speed(model,
                        use_relative_residual=False):
 
     def residual(u1):
+        # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+        model.u_CJ_for_wall = u1
         u_p1_local = u1
 
         y0 = make_post_shock_initial_state(
@@ -1247,6 +1286,8 @@ def shoot_for_CJ_speed(model,
 
     u1_CJ = brentq(residual, u1_low, u1_high, xtol=1e-3, rtol=1e-4, maxiter=30)
 
+    # 设置最终波速为 u_CJ_for_wall（用于壁面项计算）
+    model.u_CJ_for_wall = u1_CJ
     u_p1_CJ = u1_CJ
     y0_CJ = make_post_shock_initial_state(
         model, rho1, p1, u1_CJ,
@@ -1292,6 +1333,8 @@ def scan_for_CJ_solutions(model,
 
     for k, u1 in enumerate(u1_samples):
         try:
+            # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+            model.u_CJ_for_wall = u1
             u_p1_local = u1
             y0 = make_post_shock_initial_state(
                 model, rho1, p1, u1,
@@ -1384,6 +1427,8 @@ def scan_for_CJ_solutions(model,
             print(f"[refine] 在区间 [{u1_left:.12f}, {u1_right:.12f}] 内做 brentq")
 
         def residual_local(u1_val):
+            # 设置当前尝试的波速为 u_CJ_for_wall（用于壁面项计算）
+            model.u_CJ_for_wall = u1_val
             u_p1_local = u1_val
             y0 = make_post_shock_initial_state(
                 model, rho1, p1, u1_val,
@@ -1415,6 +1460,8 @@ def scan_for_CJ_solutions(model,
                 print(f"[refine] 区间 [{u1_left:.12f},{u1_right:.12f}] brentq 失败: {e}")
             continue
 
+        # 设置最终波速为 u_CJ_for_wall（用于壁面项计算）
+        model.u_CJ_for_wall = u1_root
         u_p1_root = u1_root
         y0_root = make_post_shock_initial_state(
             model, rho1, p1, u1_root,

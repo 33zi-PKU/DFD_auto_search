@@ -66,6 +66,10 @@ def search_optimal_Y_Al_composition(
     auto_search_shock_position=True,
     n_scan_shock=60,
     n_refine_shock=11,
+    # 管壁损失参数（可选）
+    lambda_w=0.0,        # 壁面摩擦/换热系数 [1/m]，0 则关闭（默认）
+    T0_wall=300.0,       # 壁面参考温度 [K]
+    u_CJ_for_wall=None,  # 壁面项使用的波速 [m/s]，如果为 None，则使用局部速度
     # 其他参数
     verbose=True,
     use_relative_residual=True,
@@ -158,6 +162,11 @@ def search_optimal_Y_Al_composition(
         print(f"auto_search_shock_position = {auto_search_shock_position}")
         print(f"n_scan_shock = {n_scan_shock}")
         print(f"n_refine_shock = {n_refine_shock}")
+        print(f"")
+        print(f"# ================== 管壁损失参数 ==================")
+        print(f"lambda_w = {lambda_w:.1e}        # 壁面摩擦/换热系数 [1/m]，0 则关闭（默认）")
+        print(f"T0_wall = {T0_wall:.1f}       # 壁面参考温度 [K]")
+        print(f"u_CJ_for_wall = {u_CJ_for_wall}  # 壁面项使用的波速 [m/s]，如果为 None，则使用局部速度")
         print("=" * 80)
         print("\n" + "=" * 80)
         print("开始计算")
@@ -173,6 +182,10 @@ def search_optimal_Y_Al_composition(
         model = mf.DFDModel(
             mech="h2o2.yaml",
             gamma=1.29,
+            # ====== 壁面摩擦 / 热损失参数 ======
+            lambda_w=lambda_w,
+            T0_wall=T0_wall,
+            u_CJ_for_wall=u_CJ_for_wall,
             rho_p=rho_Al,
             MW_p=27.0,
             nu_O2=3,
@@ -294,6 +307,9 @@ def search_optimal_Y_Al_composition(
                 
                 if verbose:
                     print(f"  找到 CJ 解: u1_CJ = {u1_CJ:.6f} m/s, x_sonic = {x_sonic_root:.6e} m")
+                
+                # 设置当前波速为 u_CJ_for_wall（用于壁面项计算）
+                model.u_CJ_for_wall = u1_CJ
                 
                 # 步骤2：执行声速点跳跃和激波跳跃
                 if verbose:
@@ -493,7 +509,7 @@ if __name__ == "__main__":
     # ================== Y_Al0 的扫描范围 ==================
     # 可以自定义扫描范围，或者使用默认值
     # 注意：对于每个 Y_Al0，对应的 Y_Al2O30 会自动计算为 1 - Y_Al0
-    Y_Al0_list = [0.085794, 0.085798, 0.08579, 0.0858]
+    Y_Al0_list = [0.2, 0.3, 0.4, 0.5]
     
     # 或者使用更密集的扫描
     # Y_Al0_list = np.linspace(0.05, 0.12, 8)
@@ -501,6 +517,15 @@ if __name__ == "__main__":
     # ================== 波速搜索参数 ==================
     u1_min = 1650
     u1_max = 1660
+    
+    # ================== 管壁损失参数（可选） ==================
+    # lambda_w: 壁面摩擦/换热系数 [1/m]，0 则关闭（默认）
+    # T0_wall: 壁面参考温度 [K]
+    # u_CJ_for_wall: 壁面项使用的波速 [m/s]
+    #   注意：在搜索过程中会自动设置为当前尝试的波速 u1，这里只需设置初始值
+    lambda_w = 0.3        # 启用管壁损失（设置为 0.0 则关闭）
+    T0_wall = 300.0       # 壁面参考温度
+    u_CJ_for_wall = None  # 初始值，搜索过程中会自动更新为当前波速
     
     # ================== 执行搜索 ==================
     best_result, all_results = search_optimal_Y_Al_composition(
@@ -526,8 +551,11 @@ if __name__ == "__main__":
         rtol=1e-7,
         max_step=1e-4,
         auto_search_shock_position=True,
-        n_scan_shock=21,
+        n_scan_shock=51,
         n_refine_shock=11,
+        lambda_w=lambda_w,
+        T0_wall=T0_wall,
+        u_CJ_for_wall=u_CJ_for_wall,
         verbose=True,
         use_relative_residual=True,
     )
